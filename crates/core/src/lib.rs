@@ -1,0 +1,221 @@
+//! One owner per serial session. Views consume independent cursors, never the device.
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+pub use tokio_serial::{DataBits, FlowControl, Parity, StopBits};
+mod lines;
+mod ports;
+pub use lines::{Block, MAX_VISIBLE_LINES, PushResult, TextBlocks, raw_lines};
+pub use ports::{PortFilter, PortInfo, PortKind, filter_ports, ports};
+mod access;
+pub use access::{Access, Subscription, Ticket, Transaction};
+mod hub;
+pub use hub::{PortConsumer, PortSnapshot, SessionHub, same_port};
+mod session;
+pub use session::{ControlLine, ControlLines, Session};
+pub const DEMO: &str = "模拟回环";
+pub const LIMIT: usize = 8192;
+pub const MAX_SEND: usize = 4096;
+pub const MAX_READ: usize = 4096;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub port: String,
+    pub baud: u32,
+    pub bits: DataBits,
+    pub parity: Parity,
+    pub stop: StopBits,
+    pub flow: FlowControl,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            port: DEMO.into(),
+            baud: 115200,
+            bits: DataBits::Eight,
+            parity: Parity::None,
+            stop: StopBits::One,
+            flow: FlowControl::None,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Opening,
+    Connected,
+    Closed,
+    Failed(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Rx,
+    Tx,
+}
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub seq: u64,
+    pub elapsed: Duration,
+    pub dir: Direction,
+    pub bytes: Arc<[u8]>,
+    pub owner: Option<Arc<str>>,
+    pub transaction: Option<u64>,
+    after_reconnect: bool,
+    prefix: Prefix,
+}
+
+// Keep at most three unfinished bytes per direction without decoding binary traffic.
+#[derive(Default, Debug, Clone, Copy)]
+struct Prefix {
+    bytes: [u8; 3],
+    len: usize,
+}
+impl Prefix {
+    fn slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+    fn update(&mut self, data: &[u8]) {
+        let mut tail = [0; 6];
+        let last = &data[data.len().saturating_sub(3)..];
+        tail[..self.len].copy_from_slice(self.slice());
+        tail[self.len..self.len + last.len()].copy_from_slice(last);
+        let end = self.len + last.len();
+        self.len = 0;
+        for n in 1..=end.min(3) {
+            let part = &tail[end - n..end];
+            if std::str::from_utf8(part)
+                .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+            {
+                self.bytes[..n].copy_from_slice(part);
+                self.len = n;
+                break;
+            }
+        }
+    }
+}
+impl Event {
+    /// Construct an event from a saved capture for offline playback and tests.
+    pub fn recorded(seq: u64, elapsed: Duration, dir: Direction, bytes: impl AsRef<[u8]>) -> Self {
+        Self {
+            seq,
+            elapsed,
+            dir,
+            bytes: Arc::from(bytes.as_ref()),
+            owner: None,
+            transaction: None,
+            after_reconnect: false,
+            prefix: Prefix::default(),
+        }
+    }
+
+    /// Characters split across reads are displayed on the row where they complete.
+    pub fn text(&self) -> String {
+        let mut joined = self.prefix.slice().to_vec();
+        joined.extend_from_slice(&self.bytes);
+        let mut pending = Prefix::default();
+        pending.update(&joined);
+        joined.truncate(joined.len() - pending.len);
+        String::from_utf8_lossy(&joined).into_owned()
+    }
+}
+struct Log {
+    connected_once: bool,
+    boundary: bool,
+    schedule: access::Schedule,
+    start: Instant,
+    tails: [Prefix; 2],
+    status: Status,
+    events: VecDeque<Event>,
+    next: u64,
+    rx: u64,
+    tx: u64,
+}
+impl Log {
+    fn new() -> Self {
+        Self {
+            connected_once: false,
+            boundary: false,
+            schedule: Default::default(),
+            start: Instant::now(),
+            tails: Default::default(),
+            status: Status::Opening,
+            events: VecDeque::new(),
+            next: 0,
+            rx: 0,
+            tx: 0,
+        }
+    }
+    fn push(&mut self, dir: Direction, data: &[u8]) {
+        if self.events.len() == LIMIT {
+            self.events.pop_front();
+        }
+        let tail = &mut self.tails[dir as usize];
+        let e = Event {
+            owner: None,
+            transaction: None,
+            after_reconnect: std::mem::take(&mut self.boundary),
+            prefix: *tail,
+            seq: self.next,
+            elapsed: self.start.elapsed(),
+            dir,
+            bytes: data.into(),
+        };
+        tail.update(data);
+        self.next += 1;
+        match dir {
+            Direction::Rx => self.rx += data.len() as u64,
+            Direction::Tx => self.tx += data.len() as u64,
+        };
+        self.events.push_back(e);
+    }
+    fn since(&self, cursor: u64) -> Batch {
+        self.batch(cursor, LIMIT)
+    }
+    fn batch(&self, cursor: u64, limit: usize) -> Batch {
+        let first = self.next - self.events.len() as u64;
+        let from = cursor.clamp(first, self.next);
+        Batch {
+            events: self
+                .events
+                .range((from - first) as usize..)
+                .take(limit)
+                .cloned()
+                .collect(),
+            next: self.next.min(from.saturating_add(limit as u64)),
+            skipped: first.saturating_sub(cursor),
+            status: self.status.clone(),
+            rx: self.rx,
+            tx: self.tx,
+        }
+    }
+}
+pub struct Batch {
+    pub events: Vec<Event>,
+    pub next: u64,
+    pub skipped: u64,
+    pub status: Status,
+    pub rx: u64,
+    pub tx: u64,
+}
+type Shared = Arc<Mutex<Log>>;
+pub fn encode(text: &str, hex: bool, ending: &str) -> Result<Vec<u8>, String> {
+    let mut data = if hex {
+        let compact: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+        if !compact.len().is_multiple_of(2) || !compact.iter().all(u8::is_ascii_hexdigit) {
+            return Err("HEX 需要成对的十六进制数字，例如 41 54".into());
+        }
+        compact
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
+    } else {
+        text.as_bytes().to_vec()
+    };
+    data.extend_from_slice(ending.as_bytes());
+    Ok(data)
+}
+#[cfg(test)]
+mod tests;

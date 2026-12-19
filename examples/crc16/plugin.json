@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "rustcom.crc16",
+  "name": "CRC-16 / MODBUS",
+  "tab": "CRC",
+  "version": "0.1.0",
+  "api_min": 1,
+  "api_max": 1,
+  "entry": "rustcom-crc16.exe",
+  "capabilities": ["command"],
+  "commands": [{"id": "crc16", "title": "计算 CRC-16"}]
+}

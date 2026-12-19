@@ -1,0 +1,6 @@
+{
+  "schema": 1, "api_min": 2, "api_max": 2,
+  "id": "rustcom.python-echo", "version": "0.1.0", "name": "Python 回环示例", "tab": "Python",
+  "entry": "python-echo.exe", "capabilities": ["command", "serial.exchange"],
+  "commands": [{"id":"echo", "title":"双行回环", "serial":true, "demo_only":true}]
+}

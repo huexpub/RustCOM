@@ -1,0 +1,18 @@
+[package]
+name = "rustcom-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustcom-analysis.workspace = true
+rustcom-core.workspace = true
+rustcom-plugin-host.workspace = true
+rustcom-plugin-ui.workspace = true
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

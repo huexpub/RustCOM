@@ -1,0 +1,10 @@
+[package]
+name = "rustcom"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustcom-ui.workspace = true
+
+[build-dependencies]
+embed-resource = "=3.0.12"

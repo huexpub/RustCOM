@@ -1,0 +1,12 @@
+[package]
+name = "rustcom-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "time", "io-util", "macros", "sync"] }
+tokio-serial = "5"
+regex = "=1.13.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_Devices_Communication", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Registry", "Win32_System_Threading"] }

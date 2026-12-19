@@ -1,0 +1,9 @@
+[package]
+name = "rustcom-analysis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+regex = "1"
+serde.workspace = true
+rustcom-core.workspace = true

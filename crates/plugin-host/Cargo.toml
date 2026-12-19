@@ -1,0 +1,18 @@
+[package]
+name = "rustcom-plugin-host"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+rustcom-plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+hex = "0.4"
+ring = "0.17"
+tokio = { version = "1", features = ["rt", "time", "io-util", "macros", "sync", "process"] }
+
+tempfile = "3"
+
+rustcom-core.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "rustcom-plugin-ui"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+gpui = "=0.3.0"
+rustcom-plugin-api.workspace = true

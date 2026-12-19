@@ -1,0 +1,592 @@
+//! Local, opt-in process plugins. No serial API is exposed in protocol v1.
+mod serial;
+pub use rustcom_plugin_api::{SerialAction, SerialEffect, SerialExtensions, SerialPanel};
+pub use serial::SerialUpdate;
+mod jobs;
+pub mod package;
+pub use package::{BUILT_IN_PUBLISHER_KEY, PACKAGE_PLATFORM, PackagePreview, PermissionChanges};
+mod process;
+use jobs::{Job, Task};
+use rustcom_core::Access;
+use rustcom_plugin_api::Panel;
+use std::collections::HashMap;
+use std::fs;
+mod registry;
+use registry::{Entry, PackageRecord, RollbackTarget};
+use rustcom_plugin_api::MAX_INPUT;
+pub use rustcom_plugin_api::{Command, Field, FieldKind, Group};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub struct Plugin {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    pub enabled: bool,
+    pub commands: Vec<Command>,
+    pub capabilities: Vec<String>,
+    pub tab: String,
+    pub groups: Vec<Group>,
+    pub serial_extensions: Option<SerialExtensions>,
+}
+pub struct Update {
+    pub plugin: String,
+    pub generation: u64,
+    pub panel: Panel,
+}
+pub struct Host {
+    path: PathBuf,
+    entries: Vec<Entry>,
+    trusted_keys: Vec<[u8; 32]>,
+    jobs: Vec<Job>,
+    sequence: u64,
+    access: Option<Access>,
+    plugin_access: HashMap<String, Option<Access>>,
+    observers: HashMap<String, Job>,
+    stopping: Vec<Job>,
+    completed: Vec<Update>,
+    serial: serial::State,
+}
+impl Host {
+    pub fn open() -> Result<Self, String> {
+        let base = std::env::var_os("LOCALAPPDATA").ok_or("未找到 LOCALAPPDATA")?;
+        Self::at(Path::new(&base).join("RustCOM"))
+    }
+    pub fn at(dir: impl AsRef<Path>) -> Result<Self, String> {
+        let keys = package::default_trusted_keys()?;
+        Self::at_with_keys(dir, &keys)
+    }
+    /// Opens a host that trusts the given raw Ed25519 public keys instead of the built-in key.
+    pub fn at_with_keys(dir: impl AsRef<Path>, keys: &[[u8; 32]]) -> Result<Self, String> {
+        let path = dir.as_ref().join("plugins.json");
+        Ok(Self {
+            entries: registry::load(&path)?,
+            path,
+            trusted_keys: keys.to_vec(),
+            jobs: vec![],
+            sequence: 0,
+            access: None,
+            plugin_access: HashMap::new(),
+            observers: HashMap::new(),
+            stopping: vec![],
+            completed: vec![],
+            serial: serial::State::default(),
+        })
+    }
+    pub fn list(&self) -> Vec<Plugin> {
+        self.entries
+            .iter()
+            .map(|e| {
+                let m = &e.manifest;
+                Plugin {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    version: m.version.clone(),
+                    source: e.source.display().to_string(),
+                    enabled: e.enabled,
+                    commands: m.commands.clone(),
+                    capabilities: m.capabilities.clone(),
+                    tab: m.tab_label(),
+                    groups: m.groups.clone(),
+                    serial_extensions: e.extensions().cloned(),
+                }
+            })
+            .collect()
+    }
+    fn commit(&mut self, entries: Vec<Entry>) -> Result<(), String> {
+        registry::save(&self.path, &entries)?;
+        self.entries = entries;
+        Ok(())
+    }
+    pub fn import(&mut self, path: &Path) -> Result<(), String> {
+        let item = Entry::read(path)?;
+        if self
+            .entries
+            .iter()
+            .any(|e| e.manifest.id == item.manifest.id)
+        {
+            return Err("该插件 ID 已导入".into());
+        }
+        let mut next = self.entries.clone();
+        next.push(item);
+        self.commit(next)
+    }
+    fn index(&self, id: &str) -> Result<usize, String> {
+        self.entries
+            .iter()
+            .position(|e| e.manifest.id == id)
+            .ok_or_else(|| "未找到插件".into())
+    }
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
+        let index = self.index(id)?;
+        let mut next = self.entries.clone();
+        if enabled {
+            next[index].verify()?;
+        } else {
+            self.stop_plugin(id);
+        }
+        next[index].enabled = enabled;
+        self.commit(next)
+    }
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        let index = self.index(id)?;
+        self.stop_plugin(id);
+        let mut next = self.entries.clone();
+        next.remove(index);
+        self.commit(next)
+    }
+    /// Validates a signed offline package and computes permission changes against
+    /// the currently registered plugin with the same ID, without writing anything.
+    pub fn inspect_package(&self, path: &Path) -> Result<PackagePreview, String> {
+        let verified = package::verify_package(path, &self.trusted_keys)?;
+        let existing = self
+            .entries
+            .iter()
+            .find(|entry| entry.manifest.id == verified.manifest.id);
+        Ok(package::preview(&verified, existing))
+    }
+    /// Installs or upgrades a signed offline package into a managed directory
+    /// under the host configuration directory.
+    ///
+    /// A fresh install starts disabled, matching directory import. Upgrading an
+    /// existing plugin ID preserves its enabled state and keeps the previous
+    /// entry and files as a rollback target. Changed capabilities or commands
+    /// require `confirm_permissions == true`.
+    pub fn install_package(
+        &mut self,
+        path: &Path,
+        confirm_permissions: bool,
+    ) -> Result<PackagePreview, String> {
+        let verified = package::verify_package(path, &self.trusted_keys)?;
+        let existing_index = self
+            .entries
+            .iter()
+            .position(|entry| entry.manifest.id == verified.manifest.id);
+        let preview = package::preview(&verified, existing_index.map(|i| &self.entries[i]));
+        if !confirm_permissions {
+            if existing_index.is_some() && !preview.permission_changes.is_empty() {
+                return Err("权限已变更，需要确认".into());
+            }
+            return Err("安装离线插件需要确认权限".into());
+        }
+
+        let config_dir = self.path.parent().ok_or("无效的插件配置路径")?;
+        let packages_root = config_dir.join("packages");
+        let id = verified.manifest.id.clone();
+        let id_dir = packages_root.join(&id);
+        let created_root = !packages_root.exists();
+        let created_id_dir = !id_dir.exists();
+        fs::create_dir_all(&id_dir).map_err(|e| format!("无法创建插件目录 · {e}"))?;
+        let prefix = verified
+            .package_digest
+            .get(..16)
+            .ok_or("离线包摘要长度无效")?;
+        let base_name = format!("{}-{prefix}", verified.manifest.version);
+        let target = match unique_target(&id_dir, &base_name) {
+            Ok(target) => target,
+            Err(error) => {
+                cleanup_empty_dirs(&packages_root, &id_dir, created_root, created_id_dir);
+                return Err(error);
+            }
+        };
+        let temp = match tempfile::Builder::new()
+            .prefix(".install-")
+            .tempdir_in(&id_dir)
+        {
+            Ok(temp) => temp,
+            Err(e) => {
+                cleanup_empty_dirs(&packages_root, &id_dir, created_root, created_id_dir);
+                return Err(format!("无法创建插件安装临时目录 · {e}"));
+            }
+        };
+        let staged = match package::write_installed_files(path, &verified, temp.path()) {
+            Ok(()) => temp.keep(),
+            Err(error) => {
+                drop(temp);
+                cleanup_empty_dirs(&packages_root, &id_dir, created_root, created_id_dir);
+                return Err(error);
+            }
+        };
+        let canonical = match fs::rename(&staged, &target) {
+            Ok(()) => match target.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&target);
+                    cleanup_empty_dirs(&packages_root, &id_dir, created_root, created_id_dir);
+                    return Err(format!("无法解析插件安装目录 · {e}"));
+                }
+            },
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staged);
+                cleanup_empty_dirs(&packages_root, &id_dir, created_root, created_id_dir);
+                return Err(format!("无法写入插件安装目录 · {e}"));
+            }
+        };
+
+        let existing = existing_index.map(|i| self.entries[i].clone());
+        let enabled = existing.as_ref().is_some_and(|entry| entry.enabled);
+        let rollback = existing.as_ref().map(RollbackTarget::from_entry);
+        let package = PackageRecord {
+            format: package::PACKAGE_FORMAT,
+            platform: verified.platform.clone(),
+            package_digest: verified.package_digest.clone(),
+            publisher_fingerprint: verified.publisher_fingerprint.clone(),
+            entry_sha256: verified.entry_sha256.clone(),
+            rollback: rollback.map(Box::new),
+        };
+        let entry = Entry {
+            source: canonical.clone(),
+            manifest: verified.manifest.clone(),
+            enabled,
+            digest: verified.entry_sha256.clone(),
+            package: Some(package),
+        };
+        let mut next = self.entries.clone();
+        match existing_index {
+            Some(index) => next[index] = entry,
+            None => next.push(entry),
+        }
+        if let Err(error) = registry::save(&self.path, &next) {
+            let _ = fs::remove_dir_all(&canonical);
+            cleanup_empty_dirs(&packages_root, &id_dir, created_root, created_id_dir);
+            return Err(error);
+        }
+        self.entries = next;
+        if existing_index.is_some() {
+            self.stop_plugin(&id);
+        }
+        Ok(preview)
+    }
+    /// Returns the version a rollback would restore, if a rollback target exists.
+    pub fn rollback_version(&self, id: &str) -> Option<String> {
+        let entry = self.entries.iter().find(|entry| entry.manifest.id == id)?;
+        let rollback = entry.package.as_ref()?.rollback.as_ref()?;
+        Some(rollback.manifest.version.clone())
+    }
+    /// Restores the previous entry preserved by the last upgrade after verifying
+    /// its manifest and entry digest. On any error the current entry is untouched.
+    pub fn rollback(&mut self, id: &str) -> Result<String, String> {
+        let index = self.index(id)?;
+        let current = self.entries[index].clone();
+        let target = current
+            .package
+            .as_ref()
+            .and_then(|package| package.rollback.as_deref())
+            .cloned()
+            .ok_or_else(|| "该插件没有可回滚的旧版本".to_string())?;
+        let target_source = target
+            .source
+            .canonicalize()
+            .map_err(|e| format!("回滚目标无效 · {e}"))?;
+        let actual = Entry::read(&target.source).map_err(|e| format!("回滚目标无效 · {e}"))?;
+        if actual.source != target_source
+            || actual.manifest != target.manifest
+            || actual.digest != target.digest
+        {
+            return Err("回滚目标文件已改变或已损坏，无法回滚".into());
+        }
+        if actual.manifest.id != id {
+            return Err("回滚目标插件 ID 不匹配".into());
+        }
+        if let Some(package) = &target.package {
+            let valid_digest =
+                |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
+            if package.format != package::PACKAGE_FORMAT
+                || package.platform != package::PACKAGE_PLATFORM
+                || !valid_digest(&package.package_digest)
+                || !valid_digest(&package.entry_sha256)
+                || !valid_digest(&package.publisher_fingerprint)
+                || package.entry_sha256 != actual.digest
+            {
+                return Err("回滚目标包记录无效".into());
+            }
+        }
+        let restored = Entry {
+            source: actual.source,
+            manifest: actual.manifest,
+            enabled: current.enabled,
+            digest: actual.digest,
+            package: target.package.map(|package| package.without_rollback()),
+        };
+        let version = restored.manifest.version.clone();
+        let mut next = self.entries.clone();
+        next[index] = restored;
+        registry::save(&self.path, &next)?;
+        self.entries = next;
+        self.stop_plugin(id);
+        Ok(version)
+    }
+    fn access_for(&self, id: &str) -> Option<&Access> {
+        if let Some(binding) = self.plugin_access.get(id) {
+            binding.as_ref()
+        } else {
+            self.access.as_ref()
+        }
+    }
+    fn connected_for(&self, id: &str) -> Result<&Access, String> {
+        self.access_for(id)
+            .filter(|access| access.connected())
+            .ok_or_else(|| "请先连接串口".into())
+    }
+    /// The legacy single-bridge binding used by older callers and tests. Per-plugin
+    /// overrides take precedence until `bind` explicitly replaces all bindings.
+    /// Consent is per connection. An observer never follows a newly opened port.
+    pub fn bind(&mut self, access: Option<Access>) {
+        let access = access.filter(Access::connected);
+        let new_generation = access.as_ref().map(Access::generation);
+        let mut ids: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.manifest.id.clone())
+            .chain(self.plugin_access.keys().cloned())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let changed: Vec<String> = ids
+            .into_iter()
+            .filter(|id| self.access_for(id).map(Access::generation) != new_generation)
+            .collect();
+        self.access = access;
+        self.plugin_access.clear();
+        for id in changed {
+            self.binding_changed(&id);
+        }
+    }
+    /// Bind one plugin to the Access for its selected port. Bindings are independent
+    /// per plugin, and only this plugin's jobs/observer/grants reset when it changes.
+    pub fn bind_plugin(&mut self, id: &str, access: Option<Access>) -> bool {
+        let access = access.filter(Access::connected);
+        if self.access_for(id).map(Access::generation) == access.as_ref().map(Access::generation) {
+            return false;
+        }
+        self.plugin_access.insert(id.to_owned(), access);
+        self.binding_changed(id);
+        true
+    }
+    fn binding_changed(&mut self, id: &str) {
+        for job in &mut self.jobs {
+            if job.id == id && job.generation.is_some() {
+                job.cancel();
+            }
+        }
+        self.unobserve(id);
+        self.serial.forget(id);
+        self.completed.retain(|update| update.plugin != id);
+    }
+    pub fn invoke(&mut self, id: &str, command: &str, input: &str) -> Result<(), String> {
+        if self.jobs.iter().any(|job| job.id == id) {
+            return Err("请等待当前插件结束".into());
+        }
+        let entry = self.entries[self.index(id)?].clone();
+        if !entry.enabled || !entry.manifest.commands.iter().any(|c| c.id == command) {
+            return Err("插件未启用或命令未授权".into());
+        }
+        if input.len() > MAX_INPUT {
+            return Err("输入超过 8192 字节".into());
+        }
+        let cmd = entry
+            .manifest
+            .commands
+            .iter()
+            .find(|c| c.id == command)
+            .ok_or("未声明的命令")?;
+        let access = if cmd.serial {
+            Some(self.connected_for(id)?.clone())
+        } else {
+            None
+        };
+        let usb_jtag = access.as_ref().is_some_and(Access::is_usb_serial_jtag);
+        let mut pending = None;
+        let binding = if let Some(access) = access {
+            if cmd.demo_only && !access.is_demo() {
+                return Err("该命令仅允许在模拟回环使用".into());
+            }
+            if entry.manifest.protocol() >= 6 {
+                pending = Some((access.generation(), access.is_demo(), access.reserve(id)?));
+                None
+            } else {
+                Some((access.generation(), access.is_demo(), access.begin(id)?))
+            }
+        } else {
+            None
+        };
+
+        let timeout_secs = cmd
+            .timeout_secs
+            .unwrap_or(if entry.manifest.protocol() >= 6 {
+                45
+            } else if cmd.serial {
+                12
+            } else {
+                5
+            });
+        self.sequence += 1;
+        let request = rustcom_plugin_api::Request::Invoke {
+            id: self.sequence,
+            command: command.into(),
+            input: input.into(),
+        };
+        let job = Job::start_with_ticket(
+            pending,
+            entry,
+            Task::Command {
+                request,
+                binding,
+                usb_jtag,
+                timeout_secs,
+            },
+            &self.path,
+        )?;
+        self.jobs.push(job);
+        Ok(())
+    }
+    pub fn observe(&mut self, id: &str) -> Result<(), String> {
+        let entry = self.entries[self.index(id)?].clone();
+        if !entry.enabled || !entry.manifest.allows("serial.observe") {
+            return Err("插件未获串口观察权限".into());
+        }
+        if self.observing(id) {
+            return Err("已在观察该会话".into());
+        }
+        if self.observers.len() + self.stopping.len() >= 8 {
+            return Err("同时最多 8 个观察进程".into());
+        }
+        let a = self.connected_for(id)?;
+        let task = Task::Observe {
+            generation: a.generation(),
+            demo: a.is_demo(),
+            subscription: a.subscribe(),
+            usb_jtag: a.is_usb_serial_jtag(),
+        };
+        self.observers
+            .insert(id.into(), Job::start(entry, task, &self.path)?);
+        Ok(())
+    }
+    pub fn unobserve(&mut self, id: &str) {
+        if let Some(mut job) = self.observers.remove(id) {
+            job.cancel();
+            self.stopping.push(job);
+        }
+    }
+    pub fn observing(&self, id: &str) -> bool {
+        self.observers.contains_key(id)
+    }
+    fn stop_plugin(&mut self, id: &str) {
+        self.serial.forget(id);
+        self.unobserve(id);
+        self.cancel_plugin(id);
+        self.plugin_access.remove(id);
+        self.completed.retain(|update| update.plugin != id);
+    }
+    pub fn running(&self) -> Option<&str> {
+        self.jobs.first().map(|job| job.id.as_str())
+    }
+    pub fn running_for(&self, id: &str) -> bool {
+        self.jobs.iter().any(|job| job.id == id)
+    }
+    pub fn running_count(&self) -> usize {
+        self.jobs.len()
+    }
+    pub fn cancel(&mut self) {
+        for job in &mut self.jobs {
+            job.cancel();
+        }
+    }
+    pub fn cancel_plugin(&mut self, id: &str) {
+        for job in &mut self.jobs {
+            if job.id == id {
+                job.cancel();
+            }
+        }
+    }
+    pub fn poll(&mut self) -> Option<(String, Result<String, String>)> {
+        let index = self.jobs.iter().position(|job| job.done())?;
+        let mut job = self.jobs.remove(index);
+        let id = job.id.clone();
+        let mut updates = vec![];
+        job.collect(&mut updates);
+        let result = job.join();
+        if self.serial.pending_matches(&id) {
+            let call = self.serial.pending.take().unwrap();
+            return Some((
+                id,
+                result.and_then(|output| self.finish_serial(call, output)),
+            ));
+        }
+        if result.is_ok() {
+            self.completed.extend(updates);
+        }
+        Some((id, result))
+    }
+    pub fn drain(&mut self) -> Vec<Update> {
+        self.stopping.retain(|job| !job.done());
+        let mut out = std::mem::take(&mut self.completed);
+        let mut ended = vec![];
+        for (id, job) in &mut self.observers {
+            if job.done() {
+                ended.push(id.clone());
+            }
+            job.collect(&mut out);
+        }
+        for id in ended {
+            if let Some(job) = self.observers.remove(&id) {
+                let generation = job.generation.unwrap_or_default();
+                let reason = job.join().err().unwrap_or_else(|| "进程退出".into());
+                out.push(Update {
+                    plugin: id,
+                    generation,
+                    panel: Panel {
+                        logs: vec![format!("观察停止 · {reason}")],
+                        ..Panel::default()
+                    },
+                });
+            }
+        }
+        out
+    }
+}
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.stopping.append(&mut self.jobs);
+        self.stopping
+            .extend(self.observers.drain().map(|(_, job)| job));
+        for job in &mut self.stopping {
+            job.cancel();
+        }
+        for job in self.stopping.drain(..) {
+            let _ = job.join();
+        }
+    }
+}
+
+fn unique_target(dir: &Path, base: &str) -> Result<PathBuf, String> {
+    for n in 1..=1000u32 {
+        let name = if n == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-{n}")
+        };
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(format!("无法检查插件安装目录 · {e}")),
+            Ok(_) => {}
+        }
+    }
+    Err("无法分配插件安装目录".into())
+}
+
+fn cleanup_empty_dirs(
+    packages_root: &Path,
+    id_dir: &Path,
+    created_root: bool,
+    created_id_dir: bool,
+) {
+    if created_id_dir {
+        let _ = fs::remove_dir(id_dir);
+    }
+    if created_root {
+        let _ = fs::remove_dir(packages_root);
+    }
+}

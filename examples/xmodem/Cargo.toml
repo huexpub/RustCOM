@@ -1,0 +1,13 @@
+[package]
+name = "rustcom-xmodem"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rustcom-plugin-api = { path = "../../crates/plugin-api" }
+rustcom-plugin-sdk = { path = "../../crates/plugin-sdk" }
+serde_json = "1"
+
+[dev-dependencies]
+hex = "0.4"

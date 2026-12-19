@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "id": "rustcom.xmodem",
+  "name": "XMODEM 传输",
+  "tab": "XMODEM",
+  "version": "0.1.0",
+  "api_min": 5,
+  "api_max": 5,
+  "entry": "rustcom-xmodem.exe",
+  "capabilities": ["command", "serial.exchange", "serial.stream"],
+  "groups": [
+    {
+      "title": "XMODEM 传输",
+      "hint": "通过 XMODEM-CRC（128 字节 SOH 块）在当前串口收发文件，使用 v5 流式读取处理 ACK/NAK。",
+      "planned": ["YMODEM 批处理与文件信息", "1K（STX）块协商", "断点续传"]
+    }
+  ],
+  "commands": [
+    {
+      "id": "send",
+      "title": "发送文件（XMODEM-CRC）",
+      "serial": true,
+      "demo_only": false,
+      "group": "XMODEM 传输",
+      "fields": [
+        {
+          "id": "file",
+          "label": "本地文件",
+          "kind": "file",
+          "default": "",
+          "placeholder": "选择要发送的本地文件（1 字节至 4 MiB）"
+        }
+      ],
+      "confirm": "将把所选本地文件通过 XMODEM-CRC 发送到当前串口对端设备，会独占串口事务直到完成或失败。请确认目标设备与文件无误。",
+      "timeout_secs": 900
+    },
+    {
+      "id": "receive",
+      "title": "接收文件（XMODEM-CRC）",
+      "serial": true,
+      "demo_only": false,
+      "group": "XMODEM 传输",
+      "fields": [
+        {
+          "id": "folder",
+          "label": "保存目录",
+          "kind": "folder",
+          "default": "",
+          "placeholder": "选择用于保存接收文件的目录"
+        },
+        {
+          "id": "filename",
+          "label": "保存文件名",
+          "kind": "text",
+          "default": "received.bin",
+          "placeholder": "received.bin（单个 .bin 文件名，不含路径）"
+        }
+      ],
+      "confirm": "将把当前串口对端设备通过 XMODEM-CRC 发送的文件保存为所选目录下的新 .bin 文件；已有同名文件时拒绝覆盖。请确认目标设备与保存位置无误。",
+      "timeout_secs": 900
+    }
+  ]
+}

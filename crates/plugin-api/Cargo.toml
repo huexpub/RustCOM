@@ -1,0 +1,12 @@
+[package]
+name = "rustcom-plugin-api"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+semver = "1"
+
+[dev-dependencies]
+serde_json.workspace = true
