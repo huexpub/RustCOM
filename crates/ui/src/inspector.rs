@@ -10,6 +10,7 @@ enum Tool {
     Highlight,
     Find,
     Extensions,
+    Runtime,
 }
 impl Tool {
     fn title(self) -> &'static str {
@@ -19,6 +20,7 @@ impl Tool {
             Self::Highlight => "高亮",
             Self::Find => "搜索",
             Self::Extensions => "扩展",
+            Self::Runtime => "运行",
         }
     }
 }
@@ -141,12 +143,12 @@ impl Desktop {
             && previous != &Status::Closed
             && self.terminal_connected_once
         {
-            self.notify_event("串口", format!("{} 已断开", self.inspector.port), None);
+            self.notify_event("串口", format!("{} 已断开", self.config.port), None);
         }
         if previous == &self.status || self.closing {
             return;
         }
-        let port = self.inspector.port.clone();
+        let port = self.config.port.clone();
         match self.status.clone() {
             Status::Connected if self.inspector.outage.is_some() => {
                 self.finish_outage("已重新连接")
@@ -160,7 +162,7 @@ impl Desktop {
                         port: port.clone(),
                         since: Instant::now(),
                         last_error: error,
-                        anchor: self.events.back().map(|e| (self.inspector.capture, e.seq)),
+                        anchor: self.live_anchor(),
                     });
                     self.inspector.toast(format!("{port} 已断开，正在自动重连"));
                 } else {
@@ -410,6 +412,135 @@ impl Desktop {
         list
     }
 }
+impl Desktop {
+    fn runtime_panel(&self) -> Div {
+        let s = &self.stats;
+        let mut list = col()
+            .gap_2()
+            .child(muted("当前进程 · 仅显示调度状态，不改变收发顺序"));
+        if self.terminal_session().is_none() {
+            list = list.child(card().child(muted(if self.status == Status::Connected {
+                "跟随的串口会话已释放。"
+            } else {
+                "当前串口页未连接；仍可查看独立插件端口。"
+            })));
+        } else {
+            let (state, color) = if s.revoked {
+                ("已撤销 · 不再调度", 0xff938b)
+            } else if s.restoring {
+                ("恢复控制线与波特率", 0xffcf89)
+            } else if s.recovering_ms.is_some() {
+                ("失败隔离中", 0xffcf89)
+            } else if s.write_in_flight {
+                ("驱动写入中", BLUE)
+            } else if s.active_owner.is_some() {
+                ("事务独占", 0xf1c27d)
+            } else {
+                ("就绪", GREEN)
+            };
+            let mut current = card()
+                .child(
+                    row()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("串口调度"))
+                        .child(div().flex_1())
+                        .child(div().text_color(rgb(color)).child(state)),
+                )
+                .child(muted(format!(
+                    "{} · {}",
+                    self.config.port,
+                    self.status_label()
+                )))
+                .child(
+                    row().justify_between().child(muted("当前事务")).child(
+                        div()
+                            .font_family("Consolas")
+                            .child(s.active_owner.clone().unwrap_or_else(|| "空闲".into())),
+                    ),
+                )
+                .child(row().justify_between().child(muted("人工 TX 队列")).child(
+                    div().font_family("Consolas").child(format!(
+                        "{} / {}",
+                        s.manual_pending,
+                        uart::MAX_MANUAL_QUEUE
+                    )),
+                ))
+                .child(row().justify_between().child(muted("插件等待票据")).child(
+                    div().font_family("Consolas").child(format!(
+                        "{} / {}",
+                        s.tickets_waiting,
+                        uart::MAX_TICKET_QUEUE
+                    )),
+                ));
+            if let Some(ms) = s.recovering_ms {
+                current = current.child(
+                    row()
+                        .justify_between()
+                        .child(muted("隔离剩余"))
+                        .child(div().text_color(rgb(0xffcf89)).child(format!("{ms} ms"))),
+                );
+            }
+            list = list.child(current);
+        }
+        let snapshots = self.hub.snapshots();
+        if !snapshots.is_empty() {
+            list = list.child(muted(format!("共享端口 · {} 个活动会话", snapshots.len())));
+            for snapshot in snapshots {
+                let mut users = Vec::new();
+                if snapshot.terminal {
+                    users.push("串口".to_string());
+                }
+                for id in &snapshot.plugins {
+                    let name = self
+                        .plugins
+                        .entries
+                        .iter()
+                        .find(|plugin| plugin.id == *id)
+                        .map(|plugin| plugin.tab.clone())
+                        .filter(|tab| !tab.trim().is_empty())
+                        .unwrap_or_else(|| id.clone());
+                    users.push(name);
+                }
+                let active = self
+                    .terminal_port
+                    .as_deref()
+                    .is_some_and(|port| uart::same_port(port, &snapshot.config.port));
+                let st = &snapshot.stats;
+                list = list.child(
+                    card()
+                        .when(active, |d| d.border_1().border_color(rgb(GREEN)))
+                        .child(
+                            row()
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_color(rgb(if snapshot.status == Status::Connected {
+                                            GREEN
+                                        } else {
+                                            DIM
+                                        }))
+                                        .child(snapshot.config.port.clone()),
+                                )
+                                .child(div().flex_1())
+                                .child(muted(crate::desktop::status_text(
+                                    &snapshot.status,
+                                    false,
+                                    false,
+                                ))),
+                        )
+                        .child(muted(format!("消费者 {}", users.join("、"))))
+                        .child(muted(format!(
+                            "事务 {} · 人工 {} · 票据 {}",
+                            st.active_owner.as_deref().unwrap_or("空闲"),
+                            st.manual_pending,
+                            st.tickets_waiting
+                        ))),
+                );
+            }
+        }
+        list
+    }
+}
+
 fn card() -> Div {
     col()
         .gap_2()
@@ -423,7 +554,8 @@ fn card() -> Div {
 impl Desktop {
     pub(super) fn with_inspector(&self, middle: Div, window: &Window, cx: &Context<Self>) -> Div {
         let i = &self.inspector;
-        let has_ext = self.page == Page::Terminal && self.has_extensions();
+        let has_ext =
+            self.page == Page::Terminal && !self.archive.replaying() && self.has_extensions();
         let open = i
             .open
             .get(&self.page)
@@ -446,6 +578,7 @@ impl Desktop {
             (Tool::Notices, "bell", unread),
             (Tool::Find, "search", 0),
             (Tool::Extensions, "plug-zap", 0),
+            (Tool::Runtime, "activity", 0),
             (Tool::Highlight, "highlighter", 0),
             (Tool::Marks, "bookmark", i.marks.iter().count()),
         ] {
@@ -498,6 +631,7 @@ impl Desktop {
                 Tool::Highlight => self.rule_panel(cx),
                 Tool::Find => self.find_panel(cx),
                 Tool::Extensions => self.extension_panel(cx),
+                Tool::Runtime => self.runtime_panel(),
             };
             let pane = div()
                 .flex()

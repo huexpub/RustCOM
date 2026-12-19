@@ -86,6 +86,8 @@ pub struct Command {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_url: Option<String>,
     pub schema: u32,
     pub id: String,
     pub name: String,
@@ -145,6 +147,18 @@ impl Manifest {
         self.capabilities.iter().any(|c| c == capability)
     }
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = &self.update_url {
+            let url = url::Url::parse(value).map_err(|_| "更新地址无效")?;
+            if value.len() > 2048
+                || url.scheme() != "https"
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+                || value.chars().any(char::is_whitespace)
+            {
+                return Err("更新地址必须为不含凭据和片段的 HTTPS URL".into());
+            }
+        }
         if self.schema != 1 || self.api_min > self.protocol() || self.protocol() < API {
             return Err("插件清单或 API 版本不兼容".into());
         }
@@ -388,6 +402,7 @@ mod tests {
 
     fn manifest(api: (u32, u32), capabilities: &[&str], serial_command: bool) -> Manifest {
         Manifest {
+            update_url: None,
             schema: 1,
             id: "test.mod".into(),
             name: "Test".into(),

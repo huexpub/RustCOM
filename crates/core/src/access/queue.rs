@@ -50,7 +50,7 @@ impl Access {
             return Err(INVALID.into());
         }
         let s = &mut log.schedule;
-        if s.waiters.len() >= 32 {
+        if s.waiters.len() >= MAX_TICKET_QUEUE {
             return Err("串口事务队列已满".into());
         }
         let signal = Arc::new(Notify::new());

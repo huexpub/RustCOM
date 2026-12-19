@@ -17,6 +17,7 @@ pub struct PortSnapshot {
     pub status: Status,
     pub terminal: bool,
     pub plugins: Vec<String>,
+    pub stats: SessionStats,
 }
 
 struct Entry {
@@ -208,6 +209,7 @@ impl SessionHub {
             status,
             terminal: entry.consumers.contains(&PortConsumer::Terminal),
             plugins,
+            stats: entry.session.stats(),
         }
     }
 

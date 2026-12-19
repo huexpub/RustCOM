@@ -13,6 +13,27 @@ impl Desktop {
             }
         }
     }
+    pub(super) fn set_time_mode(&mut self, mode: log_time::TimeMode) {
+        self.time_mode = mode;
+    }
+    pub(super) fn log_time_width(&self) -> Pixels {
+        let latest = self
+            .events
+            .back()
+            .map(|event| event.elapsed)
+            .into_iter()
+            .chain(self.blocks.blocks().back().map(|block| block.elapsed))
+            .max()
+            .unwrap_or_default();
+        self.time_mode.column_width(latest)
+    }
+    pub(super) fn log_time_text(
+        &self,
+        elapsed: Duration,
+        timestamp: std::time::SystemTime,
+    ) -> String {
+        log_time::format_time(self.time_mode, elapsed, timestamp)
+    }
     fn render_log_item(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let filtered = !self.binary && self.find.only;
         let (index, only_line) = if filtered {
@@ -26,18 +47,34 @@ impl Desktop {
         } else {
             (index, None)
         };
-        let (seq, elapsed, dir, bytes, block, expanded) = if self.binary {
+        let (seq, elapsed, timestamp, dir, bytes, block, expanded) = if self.binary {
             let Some(e) = self.events.get(index) else {
                 return div().into_any_element();
             };
-            (e.seq, e.elapsed, e.dir, &*e.bytes, None, &self.hex_rows)
+            (
+                e.seq,
+                e.elapsed,
+                e.timestamp,
+                e.dir,
+                &*e.bytes,
+                None,
+                &self.hex_rows,
+            )
         } else {
             let Some(b) = self.blocks.blocks().get(index) else {
                 return div().into_any_element();
             };
-            (b.seq, b.elapsed, b.dir, &*b.bytes, Some(b), &self.text_rows)
+            (
+                b.seq,
+                b.elapsed,
+                b.timestamp,
+                b.dir,
+                &*b.bytes,
+                Some(b),
+                &self.text_rows,
+            )
         };
-        let t = elapsed.as_millis();
+        let time_width = self.log_time_width();
         let rx = dir == Direction::Rx;
         let color = if rx { GREEN } else { BLUE };
         let mut body = col()
@@ -61,28 +98,41 @@ impl Desktop {
                 row()
                     .id("toggle")
                     .h(px(22.))
+                    .gap_1()
                     .cursor_pointer()
                     .when(open, |d| d.bg(rgb(LINE)))
                     .hover(|d| d.bg(rgb(0x222832)))
                     .child(
                         muted(if line == 0 || filtered {
-                            format!("{:04}.{:03}", t / 1000, t % 1000)
+                            self.log_time_text(elapsed, timestamp)
                         } else {
                             String::new()
                         })
-                        .w(px(78.))
-                        .flex_shrink_0(),
+                        .w(time_width)
+                        .flex_shrink_0()
+                        .whitespace_nowrap(),
                     )
-                    .child(div().w(px(22.)).text_color(rgb(color)).child(
-                        if line != 0 && !filtered {
-                            ""
-                        } else if rx {
-                            "RX"
-                        } else {
-                            "TX"
-                        },
-                    ))
-                    .child(muted(if open { "−" } else { "+" }))
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(rgb(color))
+                            .whitespace_nowrap()
+                            .child(if line != 0 && !filtered {
+                                ""
+                            } else if rx {
+                                "RX"
+                            } else {
+                                "TX"
+                            }),
+                    )
+                    .child(
+                        muted(if open { "−" } else { "+" })
+                            .w(px(12.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap(),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(colors::styled(
                         &text,
                         painted,
@@ -114,7 +164,7 @@ impl Desktop {
                 let copy = encoded.clone();
                 item = item.child(
                     col()
-                        .ml(px(86.))
+                        .ml(time_width)
                         .my_1()
                         .px_3()
                         .py_1()
@@ -231,6 +281,8 @@ impl Desktop {
         body.into_any_element()
     }
     pub(super) fn terminal(&self, cx: &Context<Self>) -> Div {
+        let live = !self.archive.replaying();
+        let record = self.record_enabled();
         let expanded = self.panel == SerialPanel::Expanded;
         let controls = row()
             .flex_wrap()
@@ -238,21 +290,23 @@ impl Desktop {
             .p_3()
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(
-                Self::button(
-                    cx,
-                    "serial-panel",
-                    if expanded {
-                        "收起参数"
-                    } else {
-                        "展开参数"
-                    },
-                    false,
-                    |s, _, _| s.panel.toggle(),
+            .when(live, |d| {
+                d.child(
+                    Self::button(
+                        cx,
+                        "serial-panel",
+                        if expanded {
+                            "收起参数"
+                        } else {
+                            "展开参数"
+                        },
+                        false,
+                        |s, _, _| s.panel.toggle(),
+                    )
+                    .px_2(),
                 )
-                .px_2(),
-            )
-            .when(!expanded, |d| d.child(self.connection_button(cx)))
+            })
+            .when(live && !expanded, |d| d.child(self.connection_button(cx)))
             .child(Self::button(
                 cx,
                 "text",
@@ -273,6 +327,19 @@ impl Desktop {
                     s.hex_scroll.scroll_to_end()
                 }
             }))
+            .when(live, |d| {
+                d.child(
+                    Self::button(cx, "record", "记录", record, |s, _, _| {
+                        s.toggle_recording()
+                    })
+                    .bg(gpui::rgb(if record { 0x632732 } else { 0x000000 }))
+                    .text_color(gpui::rgb(if record {
+                        0xffb5be
+                    } else {
+                        0xffffff
+                    })),
+                )
+            })
             .when(!self.binary, |d| {
                 d.child(muted(if self.idle_ms == 0 {
                     "按读取分块".to_string()
@@ -281,55 +348,65 @@ impl Desktop {
                 }))
             })
             .child(div().flex_1())
-            .child(Self::button(
-                cx,
-                "follow",
-                "跟随",
-                self.follow,
-                |s, _, _| {
-                    s.follow = !s.follow;
-                    if s.follow {
-                        if s.binary {
-                            s.hex_scroll.scroll_to_end();
+            .when(live, |d| {
+                d.when_some(self.device_badge(cx), |d, badge| d.child(badge))
+                    .child(Self::button(
+                        cx,
+                        "follow",
+                        "跟随",
+                        self.follow,
+                        |s, _, _| {
+                            s.follow = !s.follow;
+                            if s.follow {
+                                if s.binary {
+                                    s.hex_scroll.scroll_to_end();
+                                } else {
+                                    s.text_scroll().scroll_to_end();
+                                }
+                            }
+                        },
+                    ))
+                    .child(Self::button(
+                        cx,
+                        "pause",
+                        if self.paused {
+                            "继续显示"
                         } else {
-                            s.text_scroll().scroll_to_end();
-                        }
-                    }
-                },
-            ))
-            .child(Self::button(
-                cx,
-                "pause",
-                if self.paused {
-                    "继续显示"
-                } else {
-                    "暂停显示"
-                },
-                self.paused,
-                |s, _, cx| {
-                    s.paused = !s.paused;
-                    s.tick(cx)
-                },
-            ))
+                            "暂停显示"
+                        },
+                        self.paused,
+                        |s, _, cx| {
+                            s.paused = !s.paused;
+                            s.tick(cx)
+                        },
+                    ))
+            })
             .child(Self::button(
                 cx,
                 "export",
-                "导出 CSV",
-                false,
-                |s, _, cx| s.save(cx),
+                "导出 ▾",
+                self.export_menu,
+                |s, _, _| s.export_menu = !s.export_menu,
             ))
-            .child(Self::button(cx, "clear", "清屏", false, |s, _, _| {
-                s.clear_log();
-                s.skipped = 0;
-                if let Some(next) = s
-                    .terminal_session()
-                    .map(|session| session.read(u64::MAX).next)
-                {
-                    s.cursor = next
-                }
-            }));
-        let mut main = col().flex_1().min_w_0().child(controls);
-        if self.has_extensions() {
+            .when(live, |d| {
+                d.child(Self::button(cx, "clear", "清屏", false, |s, _, _| {
+                    s.clear_log();
+                    s.skipped = 0;
+                    if let Some(next) = s
+                        .terminal_session()
+                        .map(|session| session.read(u64::MAX).next)
+                    {
+                        s.cursor = next
+                    }
+                }))
+            });
+        let mut main = col()
+            .flex_1()
+            .min_w_0()
+            .when(!live, |d| d.child(self.replay_controls(cx)))
+            .child(controls)
+            .when(self.export_menu, |d| d.child(self.export_choices(cx)));
+        if live && self.has_extensions() {
             main = main.child(self.extension_toolbar(cx));
         }
         if self.find.only && !self.binary {
@@ -352,10 +429,12 @@ impl Desktop {
         if self.events.is_empty() {
             main = main.child(
                 col()
+                    .relative()
                     .flex_1()
                     .items_center()
                     .justify_center()
                     .gap_3()
+                    .when_some(self.device_floating(cx), |d, floating| d.child(floating))
                     .child(
                         div()
                             .text_color(rgb(GREEN))
@@ -378,14 +457,27 @@ impl Desktop {
             } else {
                 self.text_scroll()
             };
-            main = main.child(
-                gpui::list(
-                    scroll.clone(),
-                    cx.processor(|s, index: usize, _, cx| s.render_log_item(index, cx)),
-                )
+            let log = gpui::list(
+                scroll.clone(),
+                cx.processor(|s, index: usize, _, cx| s.render_log_item(index, cx)),
+            )
+            .flex_1()
+            .min_w_0()
+            .h_full();
+            let mut area = div()
+                .flex()
                 .flex_1()
-                .min_h_0(),
-            );
+                .min_h_0()
+                .relative()
+                .child(log)
+                .when(self.map_len() >= 32, |d| d.child(self.log_map(cx)));
+            if live && let Some(floating) = self.device_floating(cx) {
+                area = area.child(floating);
+            }
+            main = main.child(area);
+        }
+        if !live {
+            return main;
         }
         let connected = self.status == Status::Connected && !self.closing;
         let rts_auto = connected && self.config.flow == FlowControl::Hardware;

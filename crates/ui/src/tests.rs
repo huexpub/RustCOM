@@ -311,6 +311,7 @@ fn package_preview(
     permission_changes: PermissionChanges,
 ) -> PackagePreview {
     PackagePreview {
+        update_url: None,
         id: "test.pkg".into(),
         name: "Pkg Test".into(),
         version: "2.0.0".into(),
@@ -487,7 +488,12 @@ impl Desktop {
         self.smoke_rule_draft(window, cx);
         let registry = self.prepare_plugin_smoke(window, cx);
         let sample_path = registry.path().join("sample.bin").display().to_string();
+        let captures = tempfile::tempdir().unwrap();
+        self.recording.dir = Some(captures.path().to_owned());
+        assert!(!self.record_enabled());
+        self.toggle_recording();
         self.toggle();
+        assert!(self.recording.running() && !self.record_default);
         cx.spawn(async move |weak, cx| {
             let _registry = registry;
             let (package_v1, package_v2) = Desktop::smoke_package_paths();
@@ -548,6 +554,13 @@ impl Desktop {
                                 }
                                 assert_eq!(s.status, Status::Connected);
                                 assert!(s.events.is_empty());
+                                s.toggle_recording();
+                                assert!(!s.recording.running());
+                                let file = std::fs::read_dir(captures.path())
+                                    .unwrap().next().unwrap().unwrap().path();
+                                let chunk = capture::load(&file, 0).unwrap();
+                                assert_eq!(chunk.events.len(), 2);
+                                assert_eq!(&*chunk.events[1].bytes, b"AT");
                                 s.panel.toggle();
                                 s.navigate(Page::History, cx);
                             }
@@ -592,6 +605,34 @@ impl Desktop {
                                     [b'A'; 407],
                                 ));
                                 s.toggle_detail(1002, 0);
+                                s.ingest_block(&uart::Event::recorded(
+                                    1003,
+                                    Duration::from_millis(500),
+                                    Direction::Rx,
+                                    b"sample log\n".repeat(96),
+                                ));
+                                assert_eq!(s.map_len(), 101);
+                                assert_eq!(s.time_mode, log_time::TimeMode::Elapsed);
+                                assert_eq!(s.log_time_width(), px(72.));
+                                assert_eq!(s.log_time_text(Duration::from_millis(45_999), std::time::UNIX_EPOCH), "000045.999");
+                                s.set_time_mode(log_time::TimeMode::Wall);
+                                assert!(s.log_time_width() > px(72.));
+                                assert_eq!(s.log_time_width(), px(149.));
+                                assert_eq!(
+                                    s.log_time_text(Duration::from_millis(45_999), std::time::UNIX_EPOCH).len(),
+                                    21
+                                );
+                                if s.plugins.entries.iter().any(|p| p.id == "test.extension" && p.enabled) {
+                                    assert_eq!(s.device.associations.len(), 1);
+                                    assert_eq!(s.device.associations[0].title, "回环测试设备");
+                                    assert_eq!(s.device.associations[0].evidence, "RX 日志特征");
+                                    assert!(s.device_badge(cx).is_some());
+                                    assert!(s.device_floating(cx).is_some());
+                                    s.device.toggle_hidden();
+                                    assert!(s.device_floating(cx).is_none());
+                                    assert!(s.device_badge(cx).is_some());
+                                    s.device.toggle_hidden();
+                                }
                                 s.block_scroll.scroll_to(ListOffset {
                                     item_ix: 1,
                                     ..Default::default()
@@ -617,6 +658,13 @@ impl Desktop {
                                 s.toggle_detail(1000, 0);
                                 assert!(s.text_rows.0.contains(&(1000, 1)));
                                 assert_eq!(s.text_rows.0.len(), 3);
+                                let bounds = s.block_scroll.viewport_bounds();
+                                s.seek_map(bounds.top() + bounds.size.height * 0.5);
+                                let pos = s.block_scroll.logical_scroll_top();
+                                assert_eq!(pos.item_ix, 4);
+                                assert_eq!(pos.offset_in_item, px(45. * 22.));
+                                assert!(!s.follow);
+                                s.set_time_mode(log_time::TimeMode::Elapsed);
                                 s.smoke_highlight();
                             }
                             6 => {
@@ -641,10 +689,13 @@ impl Desktop {
                                 }
                                 assert_eq!(s.colors.index.hits, [(1000, 0, 0), (1000, 1, 0)]);
                                 if !s.find.only {
+                                    assert_eq!(s.sample_key(0, 1, s.map_len()), (1000, 0));
                                     s.move_hit(false);
+                                    assert_eq!(s.sample_key(0, 1, s.map_len()), (1000, 1));
                                     assert_eq!(s.find.current, Some((1000, 1, 0)));
                                     s.toggle_filter();
                                     assert_eq!(s.find.rows, [(1000, 0), (1000, 1)]);
+                                    assert_eq!(s.map_len(), 2);
                                     assert!(!s.follow);
                                     cx.notify();
                                     return false;
@@ -678,6 +729,9 @@ impl Desktop {
                                 assert!(s.terminal_session().is_none());
                                 assert!(!s.hub.is_open(uart::DEMO));
                                 assert!(!s.closing && s.retry.is_none());
+                                assert!(s.device.associations.is_empty());
+                                assert!(s.device_badge(cx).is_none());
+                                assert!(s.device_floating(cx).is_none());
                                 // Exercise the cancellation button state with a stopped worker.
                                 let counts = (s.events.len(), s.rx, s.tx, s.cursor);
                                 s.status = Status::Failed("offline".into());
@@ -1108,6 +1162,59 @@ impl Desktop {
                                 assert!(!s.hub.is_open(uart::DEMO));
                                 s.plugins.entries.retain(|p| p.id != "test.port");
                                 s.config = Config::default();
+                                s.page = Page::Settings;
+                                s.settings_tab = SettingsTab::Appearance;
+                                s.appearance = appearance::Mode::Light;
+                                s.record_default = true;
+                                assert!(s.record_enabled());
+                                s.toggle();
+                            }
+                            29 if s.status == Status::Connected => {
+                                assert!(s.recording.running());
+                                s.settings_tab = SettingsTab::History;
+                                s.appearance = appearance::Mode::Auto;
+                            }
+                            30 => {
+                                let path = std::fs::read_dir(captures.path()).unwrap()
+                                    .find_map(|entry| {
+                                        let path = entry.unwrap().path();
+                                        let chunk = capture::load(&path, 0).unwrap();
+                                        (!chunk.events.is_empty()).then_some(path)
+                                    }).unwrap();
+                                s.navigate(Page::History, cx);
+                                s.request_page(path, vec![0], cx);
+                            }
+                            31 if s.archive.replaying() => {
+                                assert!(s.page == Page::Terminal);
+                                assert_eq!(s.blocks.blocks().len(), 2);
+                                s.export_menu = true;
+                                s.send(cx);
+                                assert_eq!(s.terminal_session().unwrap().pending(), 0);
+                                s.terminal_session().unwrap().write(b"live".to_vec()).unwrap();
+                            }
+                            32 if s.rx == 4 => {
+                                assert_eq!(&*s.events[1].bytes, b"AT");
+                                s.return_live();
+                                assert_eq!(&*s.events[1].bytes, b"live");
+                                s.toggle();
+                                assert!(!s.recording.running());
+                                let logs = std::fs::read_dir(captures.path()).unwrap()
+                                    .map(|entry| capture::load(&entry.unwrap().path(), 0).unwrap())
+                                    .collect::<Vec<_>>();
+                                assert_eq!(logs.len(), 2);
+                                assert!(logs.iter().all(|log| log.events.len() == 2));
+                                assert!(logs.iter().any(|log| &*log.events[0].bytes == b"live"));
+                                s.page=Page::Settings;
+                                s.settings_tab=SettingsTab::Updates;
+                                if let Some(feed)=std::env::var_os("RUSTCOM_TEST_APP_FEED") {
+                                    s.check_updates(Some(feed.into()),cx);
+                                }
+                            }
+                            33 if !s.updates.busy => {
+                                if std::env::var_os("RUSTCOM_TEST_APP_FEED").is_some() {s.download_update(cx);}
+                            }
+                            34 if !s.updates.busy => {
+                                if std::env::var_os("RUSTCOM_TEST_APP_FEED").is_some() {assert!(s.update_ready());}
                                 SMOKE_OK.store(true, std::sync::atomic::Ordering::SeqCst);
                                 return true;
                             }

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -110,19 +110,41 @@ impl Entry {
             || actual.manifest != self.manifest
             || actual.digest != self.digest
         {
-            return Err("插件文件已改变，请核对来源并重新导入".into());
+            return Err("插件文件已改变，请核对来源并重新安装".into());
         }
         Ok(self.source.join(&self.manifest.entry))
     }
 }
 
-pub(super) fn load(path: &Path) -> Result<Vec<Entry>, String> {
-    let file = match File::open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+const SCHEMA: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct Registry<T> {
+    schema: u32,
+    entries: T,
+}
+
+fn read_registry(path: &Path) -> Result<(Vec<Entry>, Option<Vec<u8>>), String> {
+    let bytes = match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((vec![], None)),
         other => other.map_err(error)?,
     };
-    let entries: Vec<Entry> =
-        serde_json::from_reader(file).map_err(|e| format!("插件记录异常 · {e}"))?;
+    let invalid = |e| format!("插件记录异常 · {e}");
+    let (entries, legacy) = if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+        (
+            serde_json::from_slice(&bytes).map_err(invalid)?,
+            Some(bytes),
+        )
+    } else {
+        let registry: Registry<Vec<Entry>> = serde_json::from_slice(&bytes).map_err(invalid)?;
+        if registry.schema != SCHEMA {
+            return Err(format!(
+                "不支持的插件记录版本 {}，请升级 RustCOM",
+                registry.schema
+            ));
+        }
+        (registry.entries, None)
+    };
     let mut ids = std::collections::HashSet::new();
     for entry in &entries {
         entry.manifest.validate()?;
@@ -130,14 +152,35 @@ pub(super) fn load(path: &Path) -> Result<Vec<Entry>, String> {
             return Err("插件记录存在重复 ID".into());
         }
     }
-    Ok(entries)
+    Ok((entries, legacy))
+}
+
+pub(super) fn load(path: &Path) -> Result<Vec<Entry>, String> {
+    read_registry(path).map(|(entries, _)| entries)
 }
 
 pub(super) fn save(path: &Path, entries: &[Entry]) -> Result<(), String> {
     let dir = path.parent().ok_or("无效的插件配置路径")?;
     fs::create_dir_all(dir).map_err(error)?;
+    // Recheck the on-disk schema even if a newer app wrote it after this host opened.
+    let backup_path = path.with_extension("json.bak");
+    if let (_, Some(bytes)) = read_registry(path)?
+        && !backup_path.try_exists().map_err(error)?
+    {
+        let mut backup = tempfile::NamedTempFile::new_in(dir).map_err(error)?;
+        backup.write_all(&bytes).map_err(error)?;
+        backup.as_file().sync_all().map_err(error)?;
+        backup.persist_noclobber(backup_path).map_err(error)?;
+    }
     let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(error)?;
-    serde_json::to_writer_pretty(temp.as_file_mut(), entries).map_err(error)?;
+    serde_json::to_writer_pretty(
+        temp.as_file_mut(),
+        &Registry {
+            schema: SCHEMA,
+            entries,
+        },
+    )
+    .map_err(error)?;
     temp.as_file().sync_all().map_err(error)?;
     temp.persist(path).map_err(error)?;
     Ok(())

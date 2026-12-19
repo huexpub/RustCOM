@@ -1,5 +1,6 @@
 //! Byte addresses refer to raw capture events, independent of display grouping or encoding.
 pub mod ansi;
+pub mod device;
 pub mod highlight;
 pub mod stream;
 use rustcom_core::{Direction, Event};

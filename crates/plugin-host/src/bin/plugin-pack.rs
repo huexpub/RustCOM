@@ -9,6 +9,7 @@ use rustcom_plugin_host::package;
 use std::{env, fs, io::Write, path::PathBuf, process::ExitCode};
 
 const USAGE: &str = "用法:
+  plugin-pack feed <rustcom|plugin:ID> <version> <url|rustcom.exe> <file> <private-key.pk8> <output.json>
   plugin-pack keygen <private-key.pk8>
   plugin-pack public <private-key.pk8>
   plugin-pack pack <plugin-dir> <private-key.pk8> <output.rcom-plugin>";
@@ -65,6 +66,23 @@ fn run() -> Result<(), String> {
             let bytes = fs::read(&args[1]).map_err(|e| format!("无法读取私钥文件 · {e}"))?;
             let public = package::public_key_from_pkcs8(&bytes)?;
             println!("{}", package::public_key_hex(&public));
+            Ok(())
+        }
+        "feed" => {
+            if args.len() != 7 {
+                return Err(USAGE.into());
+            }
+            let key = fs::read(&args[5]).map_err(|e| e.to_string())?;
+            let release = rustcom_plugin_host::updates::Release::sign(
+                &args[1],
+                &args[2],
+                &args[3],
+                std::path::Path::new(&args[4]),
+                &key,
+            )?;
+            let data = serde_json::to_vec_pretty(&release).map_err(|e| e.to_string())?;
+            fs::write(&args[6], data).map_err(|e| e.to_string())?;
+            println!("已生成签名更新清单 · {}", args[6]);
             Ok(())
         }
         "pack" => {

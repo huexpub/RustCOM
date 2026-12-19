@@ -5,7 +5,8 @@ edition.workspace = true
 
 [dependencies]
 tokio = { version = "1", features = ["rt", "time", "io-util", "macros", "sync"] }
-tokio-serial = "5"
+tokio-serial = { version = "5", features = ["serde"] }
+serde.workspace = true
 regex = "=1.13.2"
 
 [target.'cfg(windows)'.dependencies]

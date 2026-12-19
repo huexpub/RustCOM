@@ -14,6 +14,8 @@ pub const MAX_VISIBLE_LINES: usize = 128;
 pub struct Block {
     pub seq: u64,
     pub elapsed: Duration,
+    /// Wall-clock timestamp of the first read in this block.
+    pub timestamp: std::time::SystemTime,
     pub dir: Direction,
     pub bytes: std::sync::Arc<[u8]>,
     pub text: String,
@@ -94,6 +96,7 @@ impl TextBlocks {
         self.blocks.push_back(Block {
             seq: event.seq,
             elapsed: event.elapsed,
+            timestamp: event.timestamp,
             dir: event.dir,
             bytes: event.bytes.clone(),
             text: normalize_text(&event.bytes),
@@ -273,6 +276,24 @@ mod tests {
         assert_eq!(text.blocks.len(), 2);
         let total: usize = text.blocks.iter().map(|b| b.bytes.len()).sum();
         assert_eq!(total, 300);
+    }
+
+    #[test]
+    fn blocks_keep_first_read_timestamp_when_joined_and_rebuilt_events_keep_their_own() {
+        let first_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let later_time = first_time + Duration::from_millis(5);
+        let mut text = TextBlocks::default();
+        let first = Event::recorded(0, Duration::from_millis(10), Direction::Rx, b"a")
+            .with_timestamp(first_time);
+        let joined = Event::recorded(1, Duration::from_millis(15), Direction::Rx, b"b")
+            .with_timestamp(later_time);
+        assert_eq!(first.timestamp, first_time);
+        assert_eq!(joined.timestamp, later_time);
+        assert_eq!(text.push(&first, 100), PushResult::Appended);
+        assert_eq!(text.push(&joined, 100), PushResult::Joined);
+        assert_eq!(text.blocks()[0].timestamp, first_time);
+        let replay = Event::recorded(2, Duration::ZERO, Direction::Tx, b"tx");
+        assert_eq!(replay.timestamp, std::time::UNIX_EPOCH);
     }
 
     #[test]

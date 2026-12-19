@@ -41,7 +41,10 @@ impl Desktop {
         {
             self.plugins.pending_confirm = None;
         }
-        if page == Page::Terminal && self.page == page {
+        if page == Page::History {
+            self.refresh_history(cx);
+        }
+        if page == Page::Terminal && self.page == page && !self.archive.replaying() {
             self.panel.toggle();
         }
         if page == Page::Plugins {
@@ -174,14 +177,16 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.appearance.apply(window, cx);
         let status = self.status_label();
         let page = self.page.clone();
         let mut middle = div().flex().flex_1().min_h_0().child(self.nav(cx));
         middle = match page {
             Page::Terminal => middle
-                .when(self.panel == SerialPanel::Expanded, |d| {
-                    d.child(self.sidebar(cx))
-                })
+                .when(
+                    !self.archive.replaying() && self.panel == SerialPanel::Expanded,
+                    |d| d.child(self.sidebar(cx)),
+                )
                 .child(self.terminal(cx)),
             Page::History => middle.child(self.history(cx)),
             Page::Plugins => middle.child(self.plugin_page(cx)),
@@ -249,7 +254,7 @@ impl Render for Desktop {
                             true,
                             |s, _, _| s.inspector.hidden = !s.inspector.hidden,
                         ))
-                        .when(self.retry.is_some(), |d| {
+                        .when(!self.archive.replaying() && self.retry.is_some(), |d| {
                             d.child(Self::segment(
                                 cx,
                                 "stop-retry",
@@ -282,11 +287,15 @@ impl Render for Desktop {
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .text_size(px(12.))
-                    .child(
-                        div()
-                            .text_color(rgb(GREEN))
-                            .child(format!("RX  {} B", self.rx)),
-                    )
+                    .child(div().text_color(rgb(GREEN)).child(format!(
+                        "{}RX  {} B",
+                        if self.archive.replaying() {
+                            "实时 "
+                        } else {
+                            ""
+                        },
+                        self.rx
+                    )))
                     .child(
                         div()
                             .text_color(rgb(BLUE))
@@ -301,6 +310,7 @@ impl Render for Desktop {
                         },
                         uart::LIMIT
                     )))
+                    .when(self.recording.running(), |d| d.child(muted("● 记录中")))
                     .child(muted(format!("已移出 {}", self.skipped)))
                     .child(div().flex_1())
                     .when_some(self.owner.as_ref(), |d, owner| {
@@ -315,7 +325,7 @@ impl Render for Desktop {
                     .when(self.status == Status::Connected, |d| {
                         d.child(muted(format!("人工待发 {}", self.pending)))
                     })
-                    .when(self.pending > 0, |d| {
+                    .when(!self.archive.replaying() && self.pending > 0, |d| {
                         d.child(Self::segment(
                             cx,
                             "cancel-pending",
@@ -325,7 +335,9 @@ impl Render for Desktop {
                             |s, _, _| s.cancel_pending(),
                         ))
                     })
-                    .child(if self.paused {
+                    .child(if self.archive.replaying() {
+                        "只读回放"
+                    } else if self.paused {
                         "显示已暂停"
                     } else if self.follow {
                         "实时跟随"

@@ -1,9 +1,12 @@
 //! Local, opt-in process plugins. No serial API is exposed in protocol v1.
 mod serial;
-pub use rustcom_plugin_api::{SerialAction, SerialEffect, SerialExtensions, SerialPanel};
+pub use rustcom_plugin_api::{
+    SerialAction, SerialDetection, SerialEffect, SerialExtensions, SerialPanel, SerialUsbMatch,
+};
 pub use serial::SerialUpdate;
 mod jobs;
 pub mod package;
+pub mod updates;
 pub use package::{BUILT_IN_PUBLISHER_KEY, PACKAGE_PLATFORM, PackagePreview, PermissionChanges};
 mod process;
 use jobs::{Job, Task};
@@ -16,6 +19,13 @@ use registry::{Entry, PackageRecord, RollbackTarget};
 use rustcom_plugin_api::MAX_INPUT;
 pub use rustcom_plugin_api::{Command, Field, FieldKind, Group};
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialSurface<'a> {
+    Panel(&'a str),
+    Toolbar,
+    Floating,
+}
 
 #[derive(Clone)]
 pub struct Plugin {
@@ -37,6 +47,7 @@ pub struct Update {
 }
 pub struct Host {
     path: PathBuf,
+    desktop: bool,
     entries: Vec<Entry>,
     trusted_keys: Vec<[u8; 32]>,
     jobs: Vec<Job>,
@@ -49,10 +60,90 @@ pub struct Host {
     serial: serial::State,
 }
 impl Host {
-    pub fn open() -> Result<Self, String> {
-        let base = std::env::var_os("LOCALAPPDATA").ok_or("未找到 LOCALAPPDATA")?;
-        Self::at(Path::new(&base).join("RustCOM"))
+    pub fn update_sources(&self) -> Vec<(String, String, String)> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.enabled && self.allowed(entry))
+            .filter_map(|entry| {
+                let m = &entry.manifest;
+                Some((m.id.clone(), m.version.clone(), m.update_url.clone()?))
+            })
+            .collect()
     }
+    pub fn open() -> Result<Self, String> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|path| Path::new(path).is_absolute())
+            .ok_or("LOCALAPPDATA 未设置或不是绝对路径")?;
+        Self::desktop_at(
+            &Path::new(&base).join("RustCOM"),
+            &package::default_trusted_keys()?,
+        )
+    }
+    fn desktop_at(dir: &Path, keys: &[[u8; 32]]) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(registry::error)?;
+        let mut host = Self::at_with_keys(dir.canonicalize().map_err(registry::error)?, keys)?;
+        host.desktop = true;
+        for i in 0..host.entries.len() {
+            if !host.allowed(&host.entries[i]) {
+                host.entries[i].enabled = false;
+            }
+        }
+        Ok(host)
+    }
+    fn allowed(&self, entry: &Entry) -> bool {
+        !self.desktop
+            || self.managed(
+                &entry.source,
+                &entry.manifest,
+                &entry.digest,
+                entry.package.as_ref(),
+            )
+    }
+    fn managed(
+        &self,
+        source: &Path,
+        manifest: &rustcom_plugin_api::Manifest,
+        digest: &str,
+        record: Option<&PackageRecord>,
+    ) -> bool {
+        let Some(record) = record else { return false };
+        if record.format != package::PACKAGE_FORMAT
+            || record.platform != package::PACKAGE_PLATFORM
+            || record.entry_sha256 != digest
+            || !package::valid_sha256(digest)
+            || !package::valid_sha256(&record.package_digest)
+            || !self
+                .trusted_keys
+                .iter()
+                .any(|key| package::key_fingerprint(key) == record.publisher_fingerprint)
+        {
+            return false;
+        }
+        let Some(root) = self.path.parent() else {
+            return false;
+        };
+        let base = format!("{}-{}", manifest.version, &record.package_digest[..16]);
+        let name_matches = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name == base
+                    || name
+                        .strip_prefix(&base)
+                        .and_then(|s| s.strip_prefix('-'))
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            });
+        name_matches
+            && ["plugins", "packages"].iter().any(|folder| {
+                source.parent() == Some(root.join(folder).join(&manifest.id).as_path())
+            })
+    }
+    pub fn requires_signed_package(&self, id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.manifest.id == id && !self.allowed(entry))
+    }
+    /// Development host with local directory imports enabled.
     pub fn at(dir: impl AsRef<Path>) -> Result<Self, String> {
         let keys = package::default_trusted_keys()?;
         Self::at_with_keys(dir, &keys)
@@ -63,6 +154,7 @@ impl Host {
         Ok(Self {
             entries: registry::load(&path)?,
             path,
+            desktop: false,
             trusted_keys: keys.to_vec(),
             jobs: vec![],
             sequence: 0,
@@ -100,6 +192,9 @@ impl Host {
         Ok(())
     }
     pub fn import(&mut self, path: &Path) -> Result<(), String> {
+        if self.desktop {
+            return Err("桌面端仅支持安装签名包".into());
+        }
         let item = Entry::read(path)?;
         if self
             .entries
@@ -122,6 +217,9 @@ impl Host {
         let index = self.index(id)?;
         let mut next = self.entries.clone();
         if enabled {
+            if !self.allowed(&next[index]) {
+                return Err("请安装同 ID 的签名包替换此登记".into());
+            }
             next[index].verify()?;
         } else {
             self.stop_plugin(id);
@@ -172,12 +270,17 @@ impl Host {
         }
 
         let config_dir = self.path.parent().ok_or("无效的插件配置路径")?;
-        let packages_root = config_dir.join("packages");
+        let packages_root = config_dir.join("plugins");
         let id = verified.manifest.id.clone();
         let id_dir = packages_root.join(&id);
         let created_root = !packages_root.exists();
         let created_id_dir = !id_dir.exists();
-        fs::create_dir_all(&id_dir).map_err(|e| format!("无法创建插件目录 · {e}"))?;
+        for dir in [&packages_root, &id_dir] {
+            fs::create_dir_all(dir).map_err(|e| format!("无法创建插件目录 · {e}"))?;
+            if self.desktop && dir.canonicalize().map_err(registry::error)? != *dir {
+                return Err("插件安装目录不得重定向".into());
+            }
+        }
         let prefix = verified
             .package_digest
             .get(..16)
@@ -224,7 +327,9 @@ impl Host {
             }
         };
 
-        let existing = existing_index.map(|i| self.entries[i].clone());
+        let existing = existing_index
+            .map(|i| self.entries[i].clone())
+            .filter(|entry| self.allowed(entry));
         let enabled = existing.as_ref().is_some_and(|entry| entry.enabled);
         let rollback = existing.as_ref().map(RollbackTarget::from_entry);
         let package = PackageRecord {
@@ -261,18 +366,29 @@ impl Host {
     /// Returns the version a rollback would restore, if a rollback target exists.
     pub fn rollback_version(&self, id: &str) -> Option<String> {
         let entry = self.entries.iter().find(|entry| entry.manifest.id == id)?;
-        let rollback = entry.package.as_ref()?.rollback.as_ref()?;
+        let rollback = self.rollback_target(entry)?;
         Some(rollback.manifest.version.clone())
+    }
+    fn rollback_target<'a>(&self, entry: &'a Entry) -> Option<&'a RollbackTarget> {
+        let target = entry.package.as_ref()?.rollback.as_deref()?;
+        (self.allowed(entry)
+            && (!self.desktop
+                || (entry.manifest.id == target.manifest.id
+                    && self.managed(
+                        &target.source,
+                        &target.manifest,
+                        &target.digest,
+                        target.package.as_ref(),
+                    ))))
+        .then_some(target)
     }
     /// Restores the previous entry preserved by the last upgrade after verifying
     /// its manifest and entry digest. On any error the current entry is untouched.
     pub fn rollback(&mut self, id: &str) -> Result<String, String> {
         let index = self.index(id)?;
         let current = self.entries[index].clone();
-        let target = current
-            .package
-            .as_ref()
-            .and_then(|package| package.rollback.as_deref())
+        let target = self
+            .rollback_target(&current)
             .cloned()
             .ok_or_else(|| "该插件没有可回滚的旧版本".to_string())?;
         let target_source = target
@@ -280,7 +396,8 @@ impl Host {
             .canonicalize()
             .map_err(|e| format!("回滚目标无效 · {e}"))?;
         let actual = Entry::read(&target.source).map_err(|e| format!("回滚目标无效 · {e}"))?;
-        if actual.source != target_source
+        if (self.desktop && target_source != target.source)
+            || actual.source != target_source
             || actual.manifest != target.manifest
             || actual.digest != target.digest
         {

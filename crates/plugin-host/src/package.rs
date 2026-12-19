@@ -119,6 +119,7 @@ impl PermissionChanges {
 /// Result of inspecting a signed offline package without installing it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackagePreview {
+    pub update_url: Option<String>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -183,7 +184,7 @@ pub fn public_key_from_pkcs8(private_key: &[u8]) -> Result<[u8; 32], String> {
         .map_err(|_| "无效的 Ed25519 公钥长度".to_string())
 }
 
-fn valid_sha256(value: &str) -> bool {
+pub(super) fn valid_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -391,6 +392,7 @@ pub(crate) fn preview(verified: &VerifiedPackage, existing: Option<&Entry>) -> P
     });
     let needs_permission_confirmation = current_version.is_none() || !permission_changes.is_empty();
     PackagePreview {
+        update_url: verified.manifest.update_url.clone(),
         id: verified.manifest.id.clone(),
         name: verified.manifest.name.clone(),
         version: verified.manifest.version.clone(),
@@ -946,5 +948,110 @@ mod tests {
         assert!(safe_entry_name("meta.exe"));
         assert!(!safe_entry_name("../evil.exe"));
         assert!(!safe_entry_name("plugin.json"));
+    }
+
+    #[test]
+    fn desktop_replaces_legacy_directory_without_enabling_or_deleting_it() {
+        let config = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let (pair, public) = keypair();
+        let id = "test.meta";
+        let path = config.path().join("plugins.json");
+        let exe = external.path().join("meta.exe");
+        fs::write(external.path().join("plugin.json"), basic_manifest("1.0.0")).unwrap();
+        fs::write(&exe, ENTRY).unwrap();
+        let mut dev = crate::Host::at_with_keys(config.path(), &[public]).unwrap();
+        dev.import(external.path()).unwrap();
+        dev.set_enabled(id, true).unwrap();
+        let legacy = serde_json::to_vec(&dev.entries).unwrap();
+        fs::write(&path, &legacy).unwrap();
+        let mut host = crate::Host::desktop_at(config.path(), &[public]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+        assert!(host.requires_signed_package(id));
+        assert!(!host.list()[0].enabled);
+        assert!(host.import(external.path()).unwrap_err().contains("签名包"));
+        assert!(host.set_enabled(id, true).is_err());
+        assert!(host.invoke(id, "check", "").is_err());
+        let pkg = config.path().join("meta.rcom-plugin");
+        fs::write(
+            &pkg,
+            container(&pair, &meta_for(&basic_manifest("2.0.0"), ENTRY), ENTRY),
+        )
+        .unwrap();
+        host.install_package(&pkg, true).unwrap();
+        assert_eq!(fs::read(path.with_extension("json.bak")).unwrap(), legacy);
+        let registry: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(registry["schema"], 1);
+        assert!(!host.requires_signed_package(id));
+        assert!(!host.list()[0].enabled);
+        assert_eq!(host.rollback_version(id), None);
+        assert!(host.rollback(id).is_err());
+        assert!(host.entries[0].package.as_ref().unwrap().rollback.is_none());
+        host.set_enabled(id, true).unwrap();
+        assert_eq!(fs::read(path.with_extension("json.bak")).unwrap(), legacy);
+        host.remove(id).unwrap();
+        assert_eq!(fs::read(exe).unwrap(), ENTRY);
+    }
+
+    #[test]
+    fn desktop_allows_old_managed_packages_but_never_directory_rollback() {
+        let config = tempfile::tempdir().unwrap();
+        let root = config.path().canonicalize().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let (pair, public) = keypair();
+        let id = "test.meta";
+        let pkg = root.join("test.rcom-plugin");
+        let signed = |v| container(&pair, &meta_for(&basic_manifest(v), ENTRY), ENTRY);
+        fs::write(external.path().join("plugin.json"), basic_manifest("0.1.0")).unwrap();
+        fs::write(external.path().join("meta.exe"), ENTRY).unwrap();
+        let mut dev = crate::Host::at_with_keys(&root, &[public]).unwrap();
+        dev.import(external.path()).unwrap();
+        fs::write(&pkg, signed("1.0.0")).unwrap();
+        dev.install_package(&pkg, true).unwrap();
+        dev.set_enabled(id, true).unwrap();
+        assert_eq!(dev.rollback_version(id).as_deref(), Some("0.1.0"));
+        fs::rename(root.join("plugins"), root.join("packages")).unwrap();
+        let source = &mut dev.entries[0].source;
+        *source = root
+            .join("packages")
+            .join(id)
+            .join(source.file_name().unwrap());
+        fs::write(
+            root.join("plugins.json"),
+            serde_json::to_vec(&dev.entries).unwrap(),
+        )
+        .unwrap();
+        let mut host = crate::Host::desktop_at(&root, &[public]).unwrap();
+        assert!(host.list()[0].enabled);
+        assert_eq!(host.rollback_version(id), None);
+        assert!(host.rollback(id).is_err());
+        fs::write(&pkg, signed("2.0.0")).unwrap();
+        host.install_package(&pkg, true).unwrap();
+        assert!(
+            host.entries[0]
+                .source
+                .starts_with(root.join("plugins").join(id))
+        );
+        let mut reopened = crate::Host::desktop_at(&root, &[public]).unwrap();
+        assert_eq!(reopened.rollback_version(id).as_deref(), Some("1.0.0"));
+        assert_eq!(reopened.rollback(id).unwrap(), "1.0.0");
+        assert!(reopened.list()[0].enabled);
+        assert_eq!(reopened.entries[0].source, dev.entries[0].source);
+        let untrusted = crate::Host::desktop_at(&root, &[]).unwrap();
+        assert!(!untrusted.list()[0].enabled);
+    }
+
+    #[test]
+    fn newer_registry_blocks_open_and_writes_from_already_open_hosts() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("plugins.json");
+        let mut host = crate::Host::desktop_at(config.path(), &[]).unwrap();
+        let newer = br#"{"schema":2,"entries":[]}"#;
+        fs::write(&path, newer).unwrap();
+        assert!(crate::Host::at(config.path()).is_err());
+        assert!(host.commit(vec![]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), newer);
+        assert!(!path.with_extension("json.bak").exists());
     }
 }

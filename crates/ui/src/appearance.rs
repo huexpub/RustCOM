@@ -1,0 +1,130 @@
+use super::{BG, BLUE, DIM, GREEN, LINE, PANEL, TEXT};
+use gpui::{App, Rgba, Window, WindowAppearance};
+use gpui_component::{Theme, ThemeMode};
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Mode {
+    #[default]
+    Dark,
+    Light,
+    Auto,
+}
+
+// GPUI renders the desktop and its deferred paint callbacks on the UI thread.
+// Keep the resolved palette available to helpers that don't take an App.
+thread_local! {
+    static LIGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+impl Mode {
+    fn resolve(self, system: WindowAppearance) -> ThemeMode {
+        match self {
+            Self::Dark => ThemeMode::Dark,
+            Self::Light => ThemeMode::Light,
+            Self::Auto => system.into(),
+        }
+    }
+
+    pub(super) fn apply(self, window: &mut Window, cx: &mut App) {
+        let mode = self.resolve(window.appearance());
+        LIGHT.set(mode == ThemeMode::Light);
+        if Theme::global(cx).mode != mode {
+            Theme::change(mode, Some(window), cx);
+        }
+    }
+}
+
+pub(super) fn is_light() -> bool {
+    LIGHT.get()
+}
+
+pub(super) fn rgb(color: u32) -> Rgba {
+    gpui::rgb(if is_light() {
+        light_color(color)
+    } else {
+        color
+    })
+}
+
+// Highlight rules and ANSI sequences can supply a matched pair of colors.
+// Keep that pair intact. Only adapt text drawn on the default surface.
+pub(super) fn foreground(color: Option<u32>, background: Option<u32>) -> Rgba {
+    if let Some(bg) = background {
+        let brightness = 299 * (bg >> 16 & 255) + 587 * (bg >> 8 & 255) + 114 * (bg & 255);
+        gpui::rgb(color.unwrap_or(if brightness < 128_000 { TEXT } else { BG }))
+    } else {
+        rgb(color.unwrap_or(TEXT))
+    }
+}
+
+fn light_color(color: u32) -> u32 {
+    match color {
+        BG => 0xffffff,
+        PANEL => 0xf5f7fa,
+        LINE => 0xd9e0e8,
+        DIM => 0x526275,
+        TEXT | 0xffffff => 0x182535,
+        GREEN => 0x286920,
+        BLUE => 0x155da5,
+        0x0e1014 => 0xeff3f7,
+        0x11161c | 0x1c222a => 0xeef2f6,
+        0x222832 => 0xe8edf3,
+        0x25313a => 0xdcecf9,
+        0x2e3947 | 0x364250 => 0xd4dfeb,
+        0x667382 => 0x748294,
+        0x243222 | 0x2b4028 => 0xe2f3dc,
+        0x34472e | 0x354a31 => 0xcde9c4,
+        0x26231d | 0x382e21 => 0xfff5df,
+        0x805b32 => 0xc2985b,
+        0xf1c27d | 0xffcf89 | 0xffbb50 | 0xffdb92 => 0x814600,
+        0x493b22 => 0xffe6ac,
+        0xff8989 | 0xff938b => 0xb32430,
+        // Built-in log levels and timestamps on the terminal background.
+        0x8492a6 | 0x94a3b8 => 0x526275,
+        0x38bdf8 => 0x006994,
+        0xef4444 => 0xb32430,
+        0xf59e0b | 0xffcc66 => 0x814600,
+        0x22c55e => 0x166534,
+        0x818cf8 | 0xd3a2ff => 0x6340ac,
+        _ => color,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_auto_tracks_system_changes() {
+        for system in [WindowAppearance::Dark, WindowAppearance::VibrantLight] {
+            assert_eq!(Mode::Dark.resolve(system), ThemeMode::Dark);
+            assert_eq!(Mode::Light.resolve(system), ThemeMode::Light);
+            assert_eq!(Mode::Auto.resolve(system), ThemeMode::from(system));
+        }
+    }
+
+    #[test]
+    fn light_palette_keeps_text_legible() {
+        fn luminance(color: u32) -> f64 {
+            let channel = |shift: u32| {
+                let c = ((color >> shift) & 255) as f64 / 255.;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        for bg in [BG, PANEL, 0x222832, 0x2b4028] {
+            for fg in [TEXT, DIM, GREEN, BLUE, 0xf1c27d, 0xff8989] {
+                let contrast =
+                    (luminance(light_color(bg)) + 0.05) / (luminance(light_color(fg)) + 0.05);
+                assert!(contrast >= 4.5, "{fg:x} on {bg:x} has contrast {contrast}");
+            }
+        }
+    }
+}

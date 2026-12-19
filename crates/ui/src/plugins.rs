@@ -329,7 +329,7 @@ pub(super) struct PluginPage {
     extensions: extensions::Extensions,
     discard_extension_result: Option<String>,
     pub(crate) busy: bool,
-    load_epoch: u64,
+    pub(crate) load_epoch: u64,
     pub(crate) entries: Vec<Plugin>,
     pub(crate) outputs: BTreeMap<String, Result<String, String>>,
     input: Entity<InputState>,
@@ -377,6 +377,12 @@ impl PluginPage {
         changed
     }
 
+    pub(super) fn update_sources(&self) -> Vec<(String, String, String)> {
+        self.host
+            .as_ref()
+            .map(Host::update_sources)
+            .unwrap_or_default()
+    }
     pub(super) fn running(&self) -> Option<&str> {
         self.host.as_ref().and_then(Host::running)
     }
@@ -567,35 +573,16 @@ impl Desktop {
                 } else if editing {
                     s.notify_event("插件", "插件配置已更新".into(), None);
                 }
+                s.invalidate_plugin_updates();
+                if !s.updates.started && !cfg!(test) {
+                    s.updates.started = true;
+                    if s.updates.automatic {
+                        s.check_updates(None, cx);
+                    }
+                }
                 let _ = s.sync_plugin_selection();
                 s.update_plugins(cx);
                 s.remeasure_annotations();
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn import_plugin(&mut self, cx: &mut Context<Self>) {
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("导入插件目录".into()),
-        });
-        cx.spawn(async move |weak, cx| {
-            let selection = picker.await;
-            let _ = weak.update(cx, |s, cx| {
-                match selection {
-                    Ok(Ok(Some(mut paths))) => {
-                        if let Some(path) = paths.pop() {
-                            s.edit_plugins(cx, move |host| host.import(&path));
-                        }
-                    }
-                    Ok(Ok(None)) => return,
-                    Ok(Err(error)) => s.plugins.error = Some(error.to_string()),
-                    Err(_) => s.plugins.error = Some("无法打开目录选择器".into()),
-                }
                 cx.notify();
             });
         })
@@ -1092,15 +1079,8 @@ impl Desktop {
             .when(page.host.is_some() && !any_running, |d| {
                 d.child(Self::button(
                     cx,
-                    "import-plugin",
-                    "＋  导入目录",
-                    true,
-                    |s, _, cx| s.import_plugin(cx),
-                ))
-                .child(Self::button(
-                    cx,
                     "import-package",
-                    "导入离线包",
+                    "＋  安装签名包",
                     true,
                     |s, _, cx| s.import_package(cx),
                 ))
@@ -1157,7 +1137,7 @@ impl Desktop {
                         )
                         .child("还没有本地插件")
                         .child(muted(
-                            "选择包含插件清单和程序的目录。导入后默认禁用，不会自动执行。",
+                            "选择 .rcom-plugin 签名包。新安装的插件默认禁用，不会自动执行。",
                         )),
                 )
             });
@@ -1175,7 +1155,7 @@ impl Desktop {
                         .map(|(i, plugin)| self.plugin_card(i, plugin, cx)),
                 ),
         )
-        .child(muted("移除仅取消目录引用，保留本地文件。"))
+        .child(muted("移除仅取消登记，保留本地文件。"))
     }
 
     fn pending_package_panel(&self, pending: &PendingPackage, cx: &Context<Self>) -> Div {
@@ -1201,6 +1181,9 @@ impl Desktop {
                     )
                     .child(muted(pending.version_summary())),
             )
+            .when_some(preview.update_url.as_ref(), |d, url| {
+                d.child(muted(format!("启用后检查更新 · {url}")))
+            })
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1308,17 +1291,23 @@ impl Desktop {
                 move |s, _, cx| s.navigate(Page::Plugin(open_id.clone()), cx),
             ));
         }
-        header = header.child(Self::segment(
-            cx,
-            ("enable-plugin", i),
-            if enabled { "禁用" } else { "信任并启用" },
-            !enabled,
-            editable,
-            move |s, _, cx| {
-                let id = id.clone();
-                s.edit_plugins(cx, move |host| host.set_enabled(&id, !enabled));
-            },
-        ));
+        let blocked = page
+            .host
+            .as_ref()
+            .is_some_and(|host| host.requires_signed_package(&id));
+        if !blocked {
+            header = header.child(Self::segment(
+                cx,
+                ("enable-plugin", i),
+                if enabled { "禁用" } else { "信任并启用" },
+                !enabled,
+                editable,
+                move |s, _, cx| {
+                    let id = id.clone();
+                    s.edit_plugins(cx, move |host| host.set_enabled(&id, !enabled));
+                },
+            ));
+        }
         if let Some(target) = rollback_target {
             let rollback_id = rollback_id_base;
             let current_version = plugin.version.clone();
@@ -1360,6 +1349,11 @@ impl Desktop {
             .border_1()
             .border_color(rgb(LINE))
             .child(header)
+            .when(blocked, |card| {
+                card.child(muted(
+                    "此登记无法验证为受管插件，已禁用。请安装同 ID 的签名包替换，原文件会保留。",
+                ))
+            })
             .child(muted(format!(
                 "{}    ·    来源  {}",
                 plugin.id, plugin.source

@@ -3,7 +3,7 @@ use std::{
     collections::VecDeque,
     io,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub use tokio_serial::{DataBits, FlowControl, Parity, StopBits};
 mod lines;
@@ -11,7 +11,7 @@ mod ports;
 pub use lines::{Block, MAX_VISIBLE_LINES, PushResult, TextBlocks, raw_lines};
 pub use ports::{PortFilter, PortInfo, PortKind, filter_ports, ports};
 mod access;
-pub use access::{Access, Subscription, Ticket, Transaction};
+pub use access::{Access, SessionStats, Subscription, Ticket, Transaction};
 mod hub;
 pub use hub::{PortConsumer, PortSnapshot, SessionHub, same_port};
 mod session;
@@ -20,7 +20,10 @@ pub const DEMO: &str = "模拟回环";
 pub const LIMIT: usize = 8192;
 pub const MAX_SEND: usize = 4096;
 pub const MAX_READ: usize = 4096;
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub const MAX_MANUAL_QUEUE: usize = 32;
+pub const MAX_TICKET_QUEUE: usize = 32;
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub port: String,
     pub baud: u32,
@@ -57,6 +60,8 @@ pub enum Direction {
 pub struct Event {
     pub seq: u64,
     pub elapsed: Duration,
+    /// Wall-clock capture time. Offline reconstructed events use the Unix epoch.
+    pub timestamp: SystemTime,
     pub dir: Direction,
     pub bytes: Arc<[u8]>,
     pub owner: Option<Arc<str>>,
@@ -100,6 +105,7 @@ impl Event {
         Self {
             seq,
             elapsed,
+            timestamp: UNIX_EPOCH,
             dir,
             bytes: Arc::from(bytes.as_ref()),
             owner: None,
@@ -107,6 +113,35 @@ impl Event {
             after_reconnect: false,
             prefix: Prefix::default(),
         }
+    }
+
+    /// Attach an explicit capture time, useful for deterministic display and playback.
+    pub fn with_timestamp(mut self, timestamp: SystemTime) -> Self {
+        self.timestamp = timestamp;
+        self
+    }
+
+    /// Persist the decoder state so playback can start at any event.
+    pub fn playback_context(&self) -> (bool, &[u8]) {
+        (self.after_reconnect, self.prefix.slice())
+    }
+
+    pub fn restore_playback_context(
+        &mut self,
+        after_reconnect: bool,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let mut prefix = Prefix::default();
+        prefix.update(bytes);
+        if prefix.slice() != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid UTF-8 prefix",
+            ));
+        }
+        self.prefix = prefix;
+        self.after_reconnect = after_reconnect;
+        Ok(())
     }
 
     /// Characters split across reads are displayed on the row where they complete.
@@ -158,6 +193,7 @@ impl Log {
             prefix: *tail,
             seq: self.next,
             elapsed: self.start.elapsed(),
+            timestamp: SystemTime::now(),
             dir,
             bytes: data.into(),
         };
@@ -217,5 +253,7 @@ pub fn encode(text: &str, hex: bool, ending: &str) -> Result<Vec<u8>, String> {
     data.extend_from_slice(ending.as_bytes());
     Ok(data)
 }
+#[cfg(test)]
+mod stress_tests;
 #[cfg(test)]
 mod tests;

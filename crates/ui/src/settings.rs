@@ -5,10 +5,52 @@ impl Desktop {
         let tabs = [
             (SettingsTab::Filter, "串口过滤"),
             (SettingsTab::Display, "接收显示"),
+            (SettingsTab::History, "历史"),
         ];
         let pane = match self.settings_tab {
             SettingsTab::Filter => self.settings_filter(cx),
             SettingsTab::Display => self.settings_display(cx),
+            SettingsTab::History => {
+                let mut options = row();
+                for (i, (on, label)) in [(true, "开启"), (false, "关闭")].into_iter().enumerate()
+                {
+                    options = options.child(Self::button(
+                        cx,
+                        ("record-default", i),
+                        label,
+                        self.record_default == on,
+                        move |s, _, _| s.record_default = on,
+                    ));
+                }
+                col().gap_3().child("默认记录串口历史").child(options)
+                    .child(muted("新连接使用这个默认值。串口页的「记录」只控制单次连接，暂停显示、清屏不影响记录。"))
+                    .child(muted("日志包含完整收发数据，未加密，不会自动删除。请留意敏感数据和磁盘空间。"))
+                    .child(muted(self.recording.directory_label()))
+            }
+            SettingsTab::Updates => self.updates_view(cx),
+            SettingsTab::Appearance => {
+                use appearance::Mode;
+                let modes = [
+                    (Mode::Dark, "暗黑"),
+                    (Mode::Light, "白色"),
+                    (Mode::Auto, "自动"),
+                ];
+                let mut options = row();
+                for (i, (mode, label)) in modes.into_iter().enumerate() {
+                    options = options.child(Self::button(
+                        cx,
+                        ("appearance", i),
+                        label,
+                        self.appearance == mode,
+                        move |s, _, _| s.appearance = mode,
+                    ));
+                }
+                col()
+                    .gap_3()
+                    .child("外观模式")
+                    .child(options)
+                    .child(muted("自动模式跟随系统外观。"))
+            }
         };
         col()
             .flex_1()
@@ -25,33 +67,65 @@ impl Desktop {
                 col()
                     .gap_2()
                     .child(
-                        row().gap_1().child(
-                            Self::button(
-                                cx,
-                                "settings-serial-category",
-                                "串口设置",
-                                true,
-                                |_, _, _| {},
-                            )
-                            .h(px(34.))
-                            .px_6(),
-                        ),
-                    )
-                    .child(
                         row()
-                            .pl(px(16.))
                             .gap_1()
-                            .children(tabs.into_iter().enumerate().map(|(i, (tab, label))| {
+                            .child(
                                 Self::button(
                                     cx,
-                                    ("settings-tab", i),
-                                    label,
-                                    self.settings_tab == tab,
-                                    move |s, _, _| s.settings_tab = tab,
+                                    "settings-serial-category",
+                                    "串口设置",
+                                    !matches!(
+                                        self.settings_tab,
+                                        SettingsTab::Appearance | SettingsTab::Updates
+                                    ),
+                                    |s, _, _| s.settings_tab = SettingsTab::Filter,
                                 )
-                                .h(px(32.))
-                                .px_5()
-                            })),
+                                .h(px(34.))
+                                .px_6(),
+                            )
+                            .child(
+                                Self::button(
+                                    cx,
+                                    "settings-appearance",
+                                    "外观",
+                                    self.settings_tab == SettingsTab::Appearance,
+                                    |s, _, _| s.settings_tab = SettingsTab::Appearance,
+                                )
+                                .h(px(34.))
+                                .px_6(),
+                            )
+                            .child(
+                                Self::button(
+                                    cx,
+                                    "settings-updates",
+                                    "更新中心",
+                                    self.settings_tab == SettingsTab::Updates,
+                                    |s, _, _| s.settings_tab = SettingsTab::Updates,
+                                )
+                                .h(px(34.))
+                                .px_6(),
+                            ),
+                    )
+                    .when(
+                        !matches!(
+                            self.settings_tab,
+                            SettingsTab::Appearance | SettingsTab::Updates
+                        ),
+                        |d| {
+                            d.child(row().pl(px(16.)).gap_1().children(
+                                tabs.into_iter().enumerate().map(|(i, (tab, label))| {
+                                    Self::button(
+                                        cx,
+                                        ("settings-tab", i),
+                                        label,
+                                        self.settings_tab == tab,
+                                        move |s, _, _| s.settings_tab = tab,
+                                    )
+                                    .h(px(32.))
+                                    .px_5()
+                                }),
+                            ))
+                        },
                     )
                     .child(div().w_full().h(px(1.)).bg(rgb(LINE))),
             )
@@ -203,7 +277,7 @@ impl Desktop {
         col()
             .gap_4()
             .child(div().text_lg().child("接收显示"))
-            .child(muted("全局默认：文本模式下的接收空闲分段阈值，后续脚本与全局选项也会集中在这里。"))
+            .child(muted("全局默认：文本模式下的接收空闲分段阈值与日志时间列格式，后续脚本与全局选项也会集中在这里。"))
             .child(
                 row()
                     .items_start()
@@ -248,5 +322,49 @@ impl Desktop {
             .child(muted(
                 "“关闭”表示按每次串口读取分块。该设置可在连接期间修改并立即按缓存重新分组；HEX 与 CSV 始终保留原始读取字节。",
             ))
+            .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+            .child(
+                col()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("日志时间列"))
+                    .child(
+                        row()
+                            .items_start()
+                            .gap_3()
+                            .child(
+                                row()
+                                    .h(px(30.))
+                                    .w(px(108.))
+                                    .flex_shrink_0()
+                                    .child(muted("时间格式")),
+                            )
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(Self::button(
+                                        cx,
+                                        "time-mode-elapsed",
+                                        "相对计时  999999.999",
+                                        self.time_mode == log_time::TimeMode::Elapsed,
+                                        |s, _, _| s.set_time_mode(log_time::TimeMode::Elapsed),
+                                    ))
+                                    .child(Self::button(
+                                        cx,
+                                        "time-mode-wall",
+                                        "日期时间  26/12/19 19:30:41.111",
+                                        self.time_mode == log_time::TimeMode::Wall,
+                                        |s, _, _| s.set_time_mode(log_time::TimeMode::Wall),
+                                    )),
+                            ),
+                    )
+                    .child(muted(
+                        "相对计时：从采集起点显示秒.毫秒，列宽按 999999.999（约 11.5 天）预留，超过后自动增加位数。日期时间：显示本机时区的 YY/MM/DD HH:MM:SS.mmm，列宽按 21 个字符自动适配。",
+                    ))
+                    .child(muted(
+                        "切换会立即重绘文本与 HEX 日志的时间、方向和展开列；不清屏、不改原始字节，CSV 仍导出原始 elapsed_us。设置会自动保存。",
+                    )),
+            )
     }
 }

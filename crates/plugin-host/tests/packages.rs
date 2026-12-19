@@ -127,7 +127,7 @@ fn invoke(host: &mut Host, id: &str, command: &str, input: &str) -> Result<Strin
 }
 
 fn package_dir_names(root: &Path, id: &str) -> Vec<std::ffi::OsString> {
-    let mut names: Vec<_> = fs::read_dir(root.join("packages").join(id))
+    let mut names: Vec<_> = fs::read_dir(root.join("plugins").join(id))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
@@ -167,13 +167,13 @@ fn valid_package_installs_disabled_runs_and_persists() {
     assert!(preview.needs_permission_confirmation);
     assert!(host.list().is_empty());
     assert!(!config.path().join("plugins.json").exists());
-    assert!(!config.path().join("packages").exists());
+    assert!(!config.path().join("plugins").exists());
 
     let error = host.install_package(&package_path, false).unwrap_err();
     assert!(error.contains("确认"), "{error}");
     assert!(host.list().is_empty());
     assert!(!config.path().join("plugins.json").exists());
-    assert!(!config.path().join("packages").exists());
+    assert!(!config.path().join("plugins").exists());
 
     let installed = host.install_package(&package_path, true).unwrap();
     assert_eq!(installed, preview);
@@ -185,7 +185,7 @@ fn valid_package_installs_disabled_runs_and_persists() {
     let installed_dir = PathBuf::from(&plugins[0].source);
     let packages_dir = config
         .path()
-        .join("packages")
+        .join("plugins")
         .join(ID)
         .canonicalize()
         .unwrap();
@@ -201,10 +201,10 @@ fn valid_package_installs_disabled_runs_and_persists() {
         "inspect/install must not execute"
     );
     let saved: Value = serde_json::from_slice(&registry_bytes(config.path())).unwrap();
-    assert_eq!(saved[0]["package"]["format"], 1);
-    assert_eq!(saved[0]["package"]["platform"], "windows-x86_64");
+    assert_eq!(saved["entries"][0]["package"]["format"], 1);
+    assert_eq!(saved["entries"][0]["package"]["platform"], "windows-x86_64");
     assert_eq!(
-        saved[0]["package"]["publisher_fingerprint"],
+        saved["entries"][0]["package"]["publisher_fingerprint"],
         package::key_fingerprint(&public_key)
     );
     assert!(host.invoke(ID, "check", "hello").is_err());
@@ -615,9 +615,9 @@ fn tampered_untrusted_corrupt_and_failed_installs_leave_current_intact() {
     assert_eq!(registry_bytes(config.path()), before_registry);
     assert_eq!(host.list()[0].version, "1.0.0");
 
-    // Extraction failure (packages path is a file) leaves the registry untouched.
+    // Extraction failure (plugins path is a file) leaves the registry untouched.
     let blocked = tempfile::tempdir().unwrap();
-    fs::write(blocked.path().join("packages"), b"blocked").unwrap();
+    fs::write(blocked.path().join("plugins"), b"blocked").unwrap();
     let mut fresh = Host::at_with_keys(blocked.path(), &[public_key]).unwrap();
     let error = fresh.install_package(&v2, true).unwrap_err();
     assert!(error.contains("无法创建插件目录"), "{error}");
@@ -706,7 +706,7 @@ fn legacy_registry_and_directory_import_remain_compatible() {
     host.import(&source).unwrap();
     assert!(host.import(&source).is_err());
     let saved: Value = serde_json::from_slice(&registry_bytes(config.path())).unwrap();
-    let object = saved[0].as_object().unwrap();
+    let object = saved["entries"][0].as_object().unwrap();
     assert!(object.contains_key("source"));
     assert!(object.contains_key("manifest"));
     assert!(object.contains_key("enabled"));
@@ -715,7 +715,7 @@ fn legacy_registry_and_directory_import_remain_compatible() {
         !object.contains_key("package"),
         "directory imports keep legacy shape"
     );
-    assert!(!saved[0]["enabled"].as_bool().unwrap());
+    assert!(!saved["entries"][0]["enabled"].as_bool().unwrap());
     host.set_enabled("test.legacy", true).unwrap();
     assert_eq!(
         invoke(&mut host, "test.legacy", "check", "legacy").unwrap(),

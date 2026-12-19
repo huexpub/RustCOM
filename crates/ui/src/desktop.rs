@@ -34,12 +34,38 @@ impl Desktop {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入要发送的数据，按 Enter 发送"));
-        let initial_filter = uart::PortFilter::default();
+        let (preferences, warning) = preferences::Store::load();
+        let initial = preferences.saved.clone();
+        let mut updates = updates::Center::default();
+        updates.url = initial.update_url;
+        updates.automatic = initial.auto_updates;
+        let update_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://…/latest.json"));
+        update_input.update(cx, |input, cx| {
+            input.set_value(updates.url.clone(), window, cx)
+        });
+        cx.subscribe(&update_input, |s, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                s.updates.url = s.update_input.read(cx).value().trim().to_string();
+            }
+        })
+        .detach();
+        let initial_filter = initial.port_filter;
+        cx.on_release(|this, _| this.flush_preferences()).detach();
+        cx.on_app_quit(|this, _| {
+            this.stop_recording();
+            this.flush_preferences();
+            async {}
+        })
+        .detach();
         let filter_include = cx.new(|cx| {
             InputState::new(window, cx).placeholder("包含正则，可留空，例如 WCH|CH34[03]")
         });
         let filter_exclude = cx.new(|cx| {
             InputState::new(window, cx).placeholder("排除正则，可留空，例如 蓝牙|BTHENUM")
+        });
+        filter_include.update(cx, |input, cx| {
+            input.set_value(initial_filter.include.clone(), window, cx)
         });
         filter_exclude.update(cx, |input, cx| {
             input.set_value(initial_filter.exclude.clone(), window, cx)
@@ -76,7 +102,13 @@ impl Desktop {
             }
         })
         .detach();
-        let (colors, message) = colors::Colors::load();
+        let (colors, mut message) = colors::Colors::load();
+        if let Some(warning) = warning {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str(&warning);
+        }
         let mut app = Self {
             colors,
             highlight_profiles: profiles::Profiles::new(window, cx),
@@ -85,9 +117,15 @@ impl Desktop {
             page: Page::Terminal,
             inspector: inspector::Inspector::new(window, cx),
             plugins: plugins::PluginPage::new(window, cx),
+            device: Default::default(),
+            updates,
+            update_input,
             settings_tab: SettingsTab::Filter,
-            config: Config::default(),
-            profiles: HashMap::new(),
+            preferences,
+            record_default: initial.record_default,
+            appearance: initial.appearance,
+            config: initial.config,
+            profiles: initial.profiles,
             discovery: Default::default(),
             hub: uart::SessionHub::new(),
             terminal_port: None,
@@ -95,6 +133,7 @@ impl Desktop {
             retry: None,
             pending: 0,
             owner: None,
+            stats: Default::default(),
             status: Status::Closed,
             panel: SerialPanel::Expanded,
             closing: false,
@@ -104,25 +143,30 @@ impl Desktop {
             port_filter: initial_filter,
             events: VecDeque::new(),
             blocks: Default::default(),
+            minimap: Default::default(),
             block_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
-            idle_ms: 50,
+            idle_ms: initial.idle_ms,
+            time_mode: initial.time_mode,
             cursor: 0,
             skipped: 0,
             rx: 0,
             tx: 0,
             paused: false,
             follow: true,
-            binary: false,
-            tx_hex: false,
-            ending: 0,
+            binary: initial.binary,
+            tx_hex: initial.tx_hex,
+            ending: initial.ending,
             dtr: false,
             rts: false,
             hex_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
             message,
-            history: VecDeque::new(),
+            recording: Default::default(),
+            archive: Default::default(),
+            export_menu: false,
             text_rows: Default::default(),
             hex_rows: Default::default(),
         };
+        cx.on_release(|s, _| s.stop_recording()).detach();
         app.scan_ports(true, cx);
         app.open_plugins(cx);
         app
@@ -136,6 +180,7 @@ impl Desktop {
             .and_then(|port| self.hub.session(port))
     }
     fn release_terminal_port(&mut self) {
+        self.end_record_session();
         if let Some(port) = self.terminal_port.take() {
             if let Some(session) = self.hub.session(&port) {
                 session.cancel_pending();
@@ -187,11 +232,14 @@ impl Desktop {
         for event in &self.events {
             self.blocks.push(event, self.idle_ms);
         }
+        self.minimap.rebuild(self.blocks.blocks());
         self.block_scroll.reset(self.blocks.blocks().len());
     }
     pub(super) fn ingest_block(&mut self, event: &Event) {
         let old_len = self.blocks.blocks().len();
-        match self.blocks.push(event, self.idle_ms) {
+        let change = self.blocks.push(event, self.idle_ms);
+        self.minimap.update(change, self.blocks.blocks());
+        match change {
             PushResult::Joined => {
                 let len = self.blocks.blocks().len();
                 self.block_scroll.remeasure_items(len - 1..len);
@@ -239,15 +287,75 @@ impl Desktop {
         self.colors.reset();
         self.find.reset();
         self.blocks = Default::default();
+        self.minimap = Default::default();
         self.block_scroll.reset(0);
         self.hex_scroll.reset(0);
         self.text_rows.0.clear();
         self.hex_rows.0.clear();
     }
+    pub(super) fn sync_device_state(&mut self, cx: &mut Context<Self>) {
+        let busy = self.plugins.busy;
+        let epoch = self.plugins.load_epoch;
+        let mut changed = self.device.sync_catalog(&self.plugins.entries, busy, epoch);
+        let port = self.terminal_port.clone();
+        let connection = if self.closing {
+            None
+        } else {
+            port.as_deref().and_then(|port| {
+                let access = self.hub.session(port)?.access();
+                access
+                    .connected()
+                    .then(|| (port.to_owned(), access.generation()))
+            })
+        };
+        changed |= self.device.sync_connection(
+            connection
+                .as_ref()
+                .map(|(port, generation)| (port.as_str(), *generation)),
+        );
+        if connection.is_some() && !busy {
+            let usb = if port.as_deref() == Some(uart::DEMO) {
+                None
+            } else {
+                port.as_deref()
+                    .and_then(|port| {
+                        self.discovery
+                            .ports
+                            .iter()
+                            .find(|info| uart::same_port(&info.name, port))
+                    })
+                    .and_then(|info| match info.kind {
+                        uart::PortKind::Usb { vid, pid } => Some((vid, pid)),
+                        _ => None,
+                    })
+            };
+            changed |= self.device.observe_usb(usb);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.preferences.due()
+            && let Err(error) = self.save_preferences()
+        {
+            self.message = format!("无法保存偏好设置：{error}");
+            cx.notify();
+        }
         self.scan_ports(false, cx);
+        if self.recording.running() {
+            self.drain_recording();
+            if !self.recording.running() {
+                cx.notify();
+            }
+        }
         self.tick_feedback(cx);
+        self.sync_device_state(cx);
         if self.terminal_port.is_none() {
+            if self.stats != uart::SessionStats::default() {
+                self.stats = Default::default();
+                cx.notify();
+            }
             if self.closing {
                 let previous = std::mem::replace(&mut self.status, Status::Closed);
                 self.panel.on_status(&previous, &self.status, true);
@@ -266,6 +374,7 @@ impl Desktop {
         }
         let port = self.terminal_port.clone().unwrap();
         let Some(session) = self.hub.session(&port) else {
+            self.end_record_session();
             self.terminal_port = None;
             self.status = Status::Closed;
             self.closing = false;
@@ -274,9 +383,16 @@ impl Desktop {
             self.owner = None;
             self.dtr = false;
             self.rts = false;
+            self.stats = Default::default();
             self.update_plugins(cx);
+            cx.notify();
             return;
         };
+        let stats = session.stats();
+        if self.stats != stats {
+            self.stats = stats;
+            cx.notify();
+        }
         let pending = session.pending();
         let owner = session.owner();
         if (self.pending, &self.owner) != (pending, &owner) {
@@ -307,35 +423,49 @@ impl Desktop {
             self.rts = false;
         }
         self.update_plugins(cx);
+        self.sync_device_state(cx);
+        let mut device_changed = false;
         if !self.paused {
             self.cursor = b.next;
             self.skipped += b.skipped;
             if !b.events.is_empty() {
-                if b.skipped == 0 {
-                    for event in &b.events {
-                        self.ingest_block(event);
+                if b.skipped > 0 {
+                    self.device.window_gap();
+                }
+                for event in &b.events {
+                    if event.dir == Direction::Rx && self.device.observe_rx(&event.bytes, true) {
+                        device_changed = true;
                     }
                 }
-                let old = self.events.len();
-                self.events.extend(b.events);
-                let removed = self.events.len().saturating_sub(uart::LIMIT);
-                self.events.drain(..removed);
-                self.skipped += removed as u64;
-                let kept = old.saturating_sub(removed);
-                if kept < old {
-                    self.hex_scroll.splice(0..old - kept, 0);
-                    self.hex_rows.discard_before(self.events[0].seq);
-                }
-                self.hex_scroll.splice(kept..kept, self.events.len() - kept);
-                if b.skipped > 0 {
-                    self.rebuild_blocks();
-                    self.text_rows.0.clear();
-                }
-                if self.follow {
-                    if self.binary {
-                        self.hex_scroll.scroll_to_end();
-                    } else {
-                        self.text_scroll().scroll_to_end();
+                if let Some(removed) = self.archive.buffer_live(&b.events) {
+                    self.skipped += removed as u64;
+                } else {
+                    if b.skipped == 0 {
+                        for event in &b.events {
+                            self.ingest_block(event);
+                        }
+                    }
+                    let old = self.events.len();
+                    self.events.extend(b.events);
+                    let removed = self.events.len().saturating_sub(uart::LIMIT);
+                    self.events.drain(..removed);
+                    self.skipped += removed as u64;
+                    let kept = old.saturating_sub(removed);
+                    if kept < old {
+                        self.hex_scroll.splice(0..old - kept, 0);
+                        self.hex_rows.discard_before(self.events[0].seq);
+                    }
+                    self.hex_scroll.splice(kept..kept, self.events.len() - kept);
+                    if b.skipped > 0 {
+                        self.rebuild_blocks();
+                        self.text_rows.0.clear();
+                    }
+                    if self.follow {
+                        if self.binary {
+                            self.hex_scroll.scroll_to_end();
+                        } else {
+                            self.text_scroll().scroll_to_end();
+                        }
                     }
                 }
             }
@@ -344,7 +474,7 @@ impl Desktop {
         if self.handle_connection(Instant::now()) {
             cx.notify();
         }
-        if self.refresh_colors() || changed {
+        if self.refresh_colors() || changed || device_changed {
             cx.notify()
         }
     }
@@ -382,6 +512,9 @@ impl Desktop {
         self.retry.is_some() || matches!(self.status, Status::Connected | Status::Opening)
     }
     pub(super) fn toggle(&mut self) {
+        if self.archive.replaying() {
+            return;
+        }
         self.message.clear();
         let retrying = self.retry.take().is_some();
         if retrying {
@@ -418,6 +551,10 @@ impl Desktop {
             self.rts = false;
         }
         let mut config = self.config.clone();
+        let record_from = self
+            .hub
+            .session(&config.port)
+            .map_or(0, |s| s.read(u64::MAX).next);
         match self
             .hub
             .acquire(config.clone(), uart::PortConsumer::Terminal)
@@ -439,6 +576,7 @@ impl Desktop {
                 }
                 self.config = config.clone();
                 self.terminal_port = Some(config.port.clone());
+                self.begin_record_session(record_from);
                 self.terminal_connected_once = false;
                 self.pending = 0;
                 self.owner = None;
@@ -484,54 +622,18 @@ impl Desktop {
         }
     }
     pub(super) fn send(&mut self, cx: &mut Context<Self>) {
+        if self.archive.replaying() {
+            return;
+        }
         let value = self.input.read(cx).value();
         let result = uart::encode(&value, self.tx_hex, END[self.ending].1).and_then(|data| {
-            self.terminal_session()
-                .ok_or("请先连接串口")?
-                .write(data.clone())?;
+            self.terminal_session().ok_or("请先连接串口")?.write(data)?;
             if let Some(session) = self.terminal_session() {
                 self.pending = session.pending();
-            }
-            if self.history.front() != Some(&data) {
-                self.history.push_front(data);
-                self.history.truncate(100)
             }
             Ok(())
         });
         self.message = result.err().unwrap_or_default()
-    }
-    pub(super) fn save(&mut self, cx: &mut Context<Self>) {
-        if self.events.is_empty() {
-            self.message = "当前没有可导出的数据".into();
-            return;
-        }
-        let dialog = cx.prompt_for_new_path(
-            &std::env::current_dir().unwrap_or_default(),
-            Some("rustcom.csv"),
-        );
-        let events = self.events.clone();
-        cx.spawn(async move |weak, cx| {
-            let msg = match dialog.await {
-                Ok(Ok(Some(path))) => {
-                    let label = path.display().to_string();
-                    match cx
-                        .background_executor()
-                        .spawn(async move { export(path, events) })
-                        .await
-                    {
-                        Ok(()) => format!("已保存 {label}"),
-                        Err(e) => e.to_string(),
-                    }
-                }
-                Ok(Ok(None)) => return,
-                _ => "打开保存窗口失败".into(),
-            };
-            let _ = weak.update(cx, |s, cx| {
-                s.message = msg;
-                cx.notify()
-            });
-        })
-        .detach()
     }
 }
 

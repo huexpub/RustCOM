@@ -5,6 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+semver = "1"
+url = "2"
 rustcom-plugin-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true

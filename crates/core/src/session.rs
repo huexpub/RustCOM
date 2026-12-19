@@ -351,6 +351,9 @@ impl Session {
     pub fn pending(&self) -> usize {
         self.log.lock().unwrap().schedule.manual.len()
     }
+    pub fn stats(&self) -> SessionStats {
+        self.log.lock().unwrap().schedule.stats()
+    }
     pub fn owner(&self) -> Option<String> {
         self.log.lock().unwrap().schedule.owner()
     }

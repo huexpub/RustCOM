@@ -1,0 +1,296 @@
+//! Only user preferences survive a restart. Never restore connections, payloads or control lines.
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Read, path::Path, time::Instant};
+
+pub(super) fn root() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("RustCOM"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    schema: u32,
+    pub(super) config: Config,
+    pub(super) profiles: HashMap<String, Config>,
+    pub(super) port_filter: uart::PortFilter,
+    pub(super) idle_ms: u64,
+    pub(super) time_mode: log_time::TimeMode,
+    pub(super) binary: bool,
+    pub(super) tx_hex: bool,
+    pub(super) ending: usize,
+    pub(super) update_url: String,
+    pub(super) auto_updates: bool,
+    pub(super) record_default: bool,
+    pub(super) appearance: appearance::Mode,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            config: Config::default(),
+            profiles: HashMap::new(),
+            port_filter: uart::PortFilter::default(),
+            idle_ms: 50,
+            time_mode: Default::default(),
+            binary: false,
+            tx_hex: false,
+            ending: 0,
+            update_url: option_env!("RUSTCOM_UPDATE_URL").unwrap_or_default().into(),
+            auto_updates: true,
+            record_default: false,
+            appearance: Default::default(),
+        }
+    }
+}
+
+const LIMIT: u64 = 1024 * 1024;
+
+fn read(path: &Path) -> io::Result<Preferences> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Preferences::default()),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("配置文件过大"));
+    }
+    let mut prefs: Preferences = serde_json::from_slice(&bytes)?;
+    if prefs.schema != 1 {
+        return Err(io::Error::other(format!(
+            "不支持的偏好设置版本 {}，请升级 RustCOM",
+            prefs.schema
+        )));
+    }
+    if prefs.ending >= END.len() {
+        prefs.ending = 0;
+    }
+    if !matches!(prefs.idle_ms, 0 | 10 | 20 | 50 | 100 | 200 | 500 | 1000) {
+        prefs.idle_ms = 50;
+    }
+    if prefs.config.port.trim().is_empty() || prefs.config.baud == 0 {
+        prefs.config = Config::default();
+    }
+    prefs
+        .profiles
+        .retain(|name, config| !name.trim().is_empty() && *name == config.port && config.baud != 0);
+    Ok(prefs)
+}
+
+fn write(path: &Path, prefs: &Preferences) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("无效配置目录"))?;
+    let bytes = serde_json::to_vec_pretty(prefs)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::other("配置文件过大"));
+    }
+    fs::create_dir_all(directory)?;
+    if path.try_exists()? {
+        let previous: serde_json::Value =
+            serde_json::from_reader(fs::File::open(path)?.take(LIMIT + 1))?;
+        match previous.get("schema") {
+            Some(version) if version != 1 => {
+                return Err(io::Error::other("偏好设置版本已变化，请重新启动"));
+            }
+            None => {
+                let backup = path.with_extension("json.bak");
+                if !backup.try_exists()? {
+                    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+                    io::copy(&mut fs::File::open(path)?, &mut temp)?;
+                    temp.as_file().sync_all()?;
+                    temp.persist_noclobber(backup).map_err(|e| e.error)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&bytes)?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub(super) struct Store {
+    path: Option<PathBuf>,
+    pub(super) saved: Preferences,
+    next: Instant,
+}
+
+impl Store {
+    pub(super) fn load() -> (Self, Option<String>) {
+        let path = root().map(|dir| dir.join("preferences.json"));
+        let mut store = Self {
+            path,
+            saved: Preferences::default(),
+            next: Instant::now(),
+        };
+        let Some(path) = &store.path else {
+            return (
+                store,
+                (!cfg!(test)).then(|| "未找到 LOCALAPPDATA，偏好设置无法保存".into()),
+            );
+        };
+        match fs::create_dir_all(path.parent().unwrap()).and_then(|_| read(path)) {
+            Ok(saved) => {
+                store.saved = saved;
+                (store, None)
+            }
+            Err(error) => {
+                // Don't overwrite a corrupt or newer incompatible file with defaults.
+                store.path = None;
+                (
+                    store,
+                    Some(format!("偏好设置读取失败，已暂停保存：{error}")),
+                )
+            }
+        }
+    }
+
+    pub(super) fn due(&mut self) -> bool {
+        let now = Instant::now();
+        if self.path.is_none() || now < self.next {
+            return false;
+        }
+        self.next = now + Duration::from_millis(500);
+        true
+    }
+}
+
+impl Desktop {
+    pub(super) fn save_preferences(&mut self) -> io::Result<()> {
+        let Some(path) = &self.preferences.path else {
+            return Ok(());
+        };
+        let prefs = Preferences {
+            schema: 1,
+            config: self.config.clone(),
+            profiles: self.profiles.clone(),
+            port_filter: self.port_filter.clone(),
+            idle_ms: self.idle_ms,
+            time_mode: self.time_mode,
+            binary: self.archive.live_binary(self.binary),
+            tx_hex: self.tx_hex,
+            ending: self.ending,
+            update_url: self.updates.url.clone(),
+            auto_updates: self.updates.automatic,
+            record_default: self.record_default,
+            appearance: self.appearance,
+        };
+        if prefs != self.preferences.saved {
+            if let Err(error) = write(path, &prefs) {
+                self.preferences.next = Instant::now() + Duration::from_secs(30);
+                return Err(error);
+            }
+            self.preferences.saved = prefs;
+        }
+        Ok(())
+    }
+
+    pub(super) fn flush_preferences(&mut self) {
+        if let Err(error) = self.save_preferences() {
+            eprintln!("无法保存偏好设置：{error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn test_app_never_touches_personal_preferences() {
+        assert!(root().is_none());
+        let (mut store, warning) = Store::load();
+        assert!(!store.due());
+        assert!(warning.is_none());
+        assert!(!store.saved.record_default);
+    }
+
+    #[core::prelude::v1::test]
+    fn preferences_round_trip_and_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("RustCOM/preferences.json");
+        let config = Config {
+            port: "COM7".into(),
+            baud: 9600,
+            bits: DataBits::Seven,
+            parity: Parity::Odd,
+            stop: StopBits::Two,
+            flow: FlowControl::Hardware,
+        };
+        let mut prefs = Preferences {
+            schema: 1,
+            profiles: HashMap::from([(config.port.clone(), config.clone())]),
+            config,
+            port_filter: uart::PortFilter {
+                include: "蓝牙".into(),
+                exclude: String::new(),
+            },
+            idle_ms: 200,
+            time_mode: log_time::TimeMode::Wall,
+            binary: true,
+            tx_hex: true,
+            ending: 3,
+            update_url: "https://example.org/latest.json".into(),
+            auto_updates: false,
+            record_default: true,
+            appearance: appearance::Mode::Light,
+        };
+        write(&path, &prefs).unwrap();
+        assert_eq!(read(&path).unwrap(), prefs);
+        prefs.config = Config::default();
+        write(&path, &prefs).unwrap();
+        assert_eq!(read(&path).unwrap(), prefs);
+    }
+
+    #[core::prelude::v1::test]
+    fn missing_invalid_and_partial_preferences_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        assert_eq!(read(&path).unwrap(), Preferences::default());
+        fs::write(&path, "{").unwrap();
+        assert!(read(&path).is_err());
+        fs::write(
+            &path,
+            r#"{"ending":100,"idle_ms":999,"binary":true,"profiles":{"COM1":{"port":"COM2"}}}"#,
+        )
+        .unwrap();
+        let prefs = read(&path).unwrap();
+        assert!(prefs.binary);
+        assert!(prefs.profiles.is_empty());
+        assert_eq!(prefs.idle_ms, 50);
+        assert_eq!(prefs.ending, 0);
+        assert!(!prefs.record_default);
+    }
+
+    #[core::prelude::v1::test]
+    fn legacy_backup_and_future_schema_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let old = r#"{"record_default":true}"#;
+        fs::write(&path, old).unwrap();
+        let saved = read(&path).unwrap();
+        assert!(saved.record_default);
+        write(&path, &saved).unwrap();
+        assert_eq!(
+            fs::read_to_string(path.with_extension("json.bak")).unwrap(),
+            old
+        );
+        assert_eq!(read(&path).unwrap(), saved);
+        let future = r#"{"schema":42}"#;
+        fs::write(&path, future).unwrap();
+        assert!(read(&path).is_err());
+        assert!(write(&path, &saved).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), future);
+    }
+}

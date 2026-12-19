@@ -28,8 +28,8 @@ fn preview(rule: &Rule, text: String) -> Div {
         .truncate()
         .px_1()
         .rounded_sm()
-        .bg(rgb(rule.bg.unwrap_or(BG)))
-        .text_color(rgb(rule.fg.unwrap_or(TEXT)))
+        .bg(rule.bg.map(gpui::rgb).unwrap_or_else(|| rgb(BG)))
+        .text_color(appearance::foreground(rule.fg, rule.bg))
         .when(rule.bold, |d| d.font_weight(FontWeight::BOLD))
         .child(text)
 }
@@ -125,7 +125,11 @@ impl Desktop {
                     .border_color(rgb(if active { GREEN } else { LINE }))
                     .hover(|d| d.border_color(rgb(TEXT)))
                     .when_some(color, |d, c| {
-                        d.child(div().size(px(12.)).rounded_sm().bg(rgb(c)))
+                        d.child(div().size(px(12.)).rounded_sm().bg(if background {
+                            gpui::rgb(c)
+                        } else {
+                            appearance::foreground(Some(c), rule.bg)
+                        }))
                     })
                     .when(color.is_none(), |d| d.child(muted("无")))
                     .on_click(cx.listener(move |s, _, _, cx| {

@@ -88,7 +88,8 @@ impl PortInfo {
 
 /// Two optional regex rules. Both are case-insensitive regular expressions.
 /// A port must match `include` (if set) and must not match `exclude`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PortFilter {
     pub include: String,
     pub exclude: String,

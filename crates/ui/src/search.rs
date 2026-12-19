@@ -231,21 +231,25 @@ impl Desktop {
                 });
             }
         } else {
-            // Expanded detail panels have variable heights. Collapse preceding
-            // details in this block so the 22 px row offset stays exact.
-            let mut changed = false;
-            for i in 0..line {
-                changed |= self.text_rows.0.remove(&(seq, i));
-            }
-            if changed {
-                self.block_scroll.remeasure_items(ix..ix + 1);
-                self.find.scroll.reset(self.find.rows.len());
-            }
-            self.block_scroll.scroll_to(ListOffset {
-                item_ix: ix,
-                offset_in_item: px(line as f32 * 22.),
-            });
+            self.scroll_to_line(ix, line);
         }
+    }
+    pub(super) fn scroll_to_line(&mut self, ix: usize, line: usize) {
+        let seq = self.blocks.blocks()[ix].seq;
+        // Expanded detail panels have variable heights. Collapse preceding
+        // details in this block so the 22 px row offset stays exact.
+        let mut changed = false;
+        for i in 0..line {
+            changed |= self.text_rows.0.remove(&(seq, i));
+        }
+        if changed {
+            self.block_scroll.remeasure_items(ix..ix + 1);
+            self.find.scroll.reset(self.find.rows.len());
+        }
+        self.block_scroll.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: px(line as f32 * 22.),
+        });
     }
     pub(super) fn find_panel(&self, cx: &Context<Self>) -> Div {
         let f = &self.find;

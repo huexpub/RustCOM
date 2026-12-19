@@ -14,7 +14,13 @@ const DEMO_MANIFEST: &str = r#"{
   "entry": "extension-fixture.exe",
   "capabilities": ["command", "serial.observe", "serial.exchange", "serial.control", "serial.stream", "serial.configure"],
   "serial_extensions": {
-    "version": 1,
+    "version": 2,
+    "detection": {
+      "title": "回环测试设备",
+      "rx_patterns": ["^AT$"],
+      "usb": [{"vid": "1234", "pid": "5678"}]
+    },
+    "floating": ["restart"],
     "panels": [{
       "id": "device",
       "title": "设备信息",

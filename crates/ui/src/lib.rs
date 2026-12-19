@@ -1,7 +1,7 @@
 //! Native desktop interface. The executable owns Windows packaging.
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Root, Theme, ThemeMode, TitleBar,
+    Root, TitleBar,
     input::{Input, InputEvent, InputState},
 };
 use rustcom_core::{
@@ -15,16 +15,24 @@ use std::{
     time::Duration,
 };
 
+mod appearance;
 mod assets;
+mod capture;
 mod colors;
 mod components;
 mod desktop;
+mod device;
 mod discovery;
 mod history;
 mod inspector;
 mod log;
+mod log_time;
+mod minimap;
 mod plugins;
+mod preferences;
 mod profiles;
+mod recording;
+mod replace;
 mod rule_editor;
 mod search;
 mod settings;
@@ -33,9 +41,11 @@ mod sidebar;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod updates;
+use appearance::rgb;
 use assets::AppAssets;
 use components::*;
-use log::{export, hex};
+use log::hex;
 const BAUD: [u32; 12] = [
     1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000,
 ];
@@ -53,6 +63,9 @@ enum Page {
 enum SettingsTab {
     Filter,
     Display,
+    History,
+    Appearance,
+    Updates,
 }
 #[derive(Default)]
 struct ExpandedRows(BTreeSet<(u64, usize)>);
@@ -102,8 +115,14 @@ struct Desktop {
     editor: rule_editor::RuleEditor,
     inspector: inspector::Inspector,
     plugins: plugins::PluginPage,
+    device: device::DeviceTracker,
     panel: SerialPanel,
     settings_tab: SettingsTab,
+    updates: updates::Center,
+    update_input: Entity<InputState>,
+    preferences: preferences::Store,
+    record_default: bool,
+    appearance: appearance::Mode,
     config: Config,
     profiles: HashMap<String, Config>,
     discovery: discovery::Discovery,
@@ -113,6 +132,7 @@ struct Desktop {
     retry: Option<desktop::Retry>,
     pending: usize,
     owner: Option<String>,
+    stats: uart::SessionStats,
     status: Status,
     closing: bool,
     input: Entity<InputState>,
@@ -121,8 +141,10 @@ struct Desktop {
     port_filter: uart::PortFilter,
     events: VecDeque<Event>,
     blocks: uart::TextBlocks,
+    minimap: minimap::Minimap,
     block_scroll: ListState,
     idle_ms: u64,
+    time_mode: log_time::TimeMode,
     cursor: u64,
     skipped: u64,
     rx: u64,
@@ -136,16 +158,20 @@ struct Desktop {
     rts: bool,
     hex_scroll: ListState,
     message: String,
-    history: VecDeque<Vec<u8>>,
+    recording: recording::Recording,
+    archive: history::Archive,
+    export_menu: bool,
     text_rows: ExpandedRows,
     hex_rows: ExpandedRows,
 }
 pub fn run() {
+    if replace::run_if_helper() {
+        return;
+    }
     gpui_platform::application()
         .with_assets(AppAssets)
         .run(|cx| {
             gpui_component::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit()
@@ -164,7 +190,18 @@ pub fn run() {
                     ..TitleBar::window_options()
                 },
                 |w, cx| {
-                    let view = cx.new(|cx| Desktop::new(w, cx));
+                    let view = cx.new(|cx| {
+                        let desktop = Desktop::new(w, cx);
+                        desktop.appearance.apply(w, cx);
+                        cx.observe_window_appearance(w, |desktop, window, cx| {
+                            if desktop.appearance == appearance::Mode::Auto {
+                                desktop.appearance.apply(window, cx);
+                                cx.notify();
+                            }
+                        })
+                        .detach();
+                        desktop
+                    });
                     #[cfg(test)]
                     view.update(cx, |s, cx| s.run_smoke(w, cx));
                     cx.new(|cx| Root::new(view, w, cx))

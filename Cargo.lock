@@ -4807,6 +4807,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -5036,6 +5037,7 @@ name = "rustcom-core"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "serde",
  "tokio",
  "tokio-serial",
  "windows-sys 0.52.0",
@@ -5056,9 +5058,11 @@ dependencies = [
 name = "rustcom-plugin-api"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "semver",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -5069,11 +5073,13 @@ dependencies = [
  "ring",
  "rustcom-core",
  "rustcom-plugin-api",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -5101,12 +5107,15 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "reqwest",
  "rustcom-analysis",
  "rustcom-core",
  "rustcom-plugin-host",
  "rustcom-plugin-ui",
+ "serde",
  "serde_json",
  "tempfile",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5421,6 +5430,7 @@ dependencies = [
  "mach2 0.4.3",
  "nix 0.26.4",
  "scopeguard",
+ "serde",
  "unescaper",
  "windows-sys 0.52.0",
 ]

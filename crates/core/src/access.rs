@@ -71,7 +71,31 @@ impl Log {
         self.status == Status::Connected && !self.schedule.revoked
     }
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStats {
+    pub manual_pending: usize,
+    pub tickets_waiting: usize,
+    pub write_in_flight: bool,
+    pub restoring: bool,
+    pub recovering_ms: Option<u64>,
+    pub active_owner: Option<String>,
+    pub revoked: bool,
+}
 impl Schedule {
+    pub fn stats(&self) -> SessionStats {
+        SessionStats {
+            manual_pending: self.manual.len(),
+            tickets_waiting: self.waiters.len(),
+            write_in_flight: self.writing,
+            restoring: self.pending_restore.is_some() || self.restore_error.is_some(),
+            recovering_ms: (!self.revoked)
+                .then(|| self.recovering())
+                .flatten()
+                .map(|until| until.saturating_duration_since(Instant::now()).as_millis() as u64),
+            active_owner: self.owner(),
+            revoked: self.revoked,
+        }
+    }
     pub fn owner(&self) -> Option<String> {
         self.active.as_ref().map(|a| a.owner.to_string())
     }
@@ -257,6 +281,9 @@ impl Access {
     pub(super) fn is_available_for_open(&self) -> bool {
         !self.log.lock().unwrap().schedule.revoked
     }
+    pub fn stats(&self) -> SessionStats {
+        self.log.lock().unwrap().schedule.stats()
+    }
     pub(super) fn connect(&self) {
         let mut log = self.log.lock().unwrap();
         if !log.schedule.revoked {
@@ -286,7 +313,7 @@ impl Access {
         if !log.connected() {
             return Err("串口未连接".into());
         }
-        if log.schedule.manual.len() >= 32 {
+        if log.schedule.manual.len() >= MAX_MANUAL_QUEUE {
             return Err("发送队列已满".into());
         }
         log.schedule.manual.push_back(bytes);

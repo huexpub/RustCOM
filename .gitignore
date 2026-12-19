@@ -1,3 +1,7 @@
 /target/
+/private/
+/private-plugins/
+*.rcom-plugin
+*.pk8
 __pycache__/
 *.pyc

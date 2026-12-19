@@ -92,8 +92,15 @@ pub(super) struct Colors {
     cache: Lines,
     pub(super) index: search::Index,
     versions: std::collections::BTreeMap<u64, u64>,
+    pub(super) revision: u64,
 }
 impl Colors {
+    fn changed(&mut self, changed: bool) -> bool {
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
     pub(super) fn load() -> (Self, String) {
         let loaded = if cfg!(test) {
             Ok(Settings::default())
@@ -117,6 +124,7 @@ impl Colors {
                 cache: Lines::new(),
                 index: Default::default(),
                 versions: Default::default(),
+                revision: 0,
             },
             message,
         )
@@ -126,6 +134,7 @@ impl Colors {
         self.cache.clear();
         self.index = Default::default();
         self.versions.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
     pub(super) fn busy(&self) -> bool {
         self.worker.as_ref().is_some_and(|w| w.busy)
@@ -166,7 +175,7 @@ impl Colors {
                 if changed {
                     self.index.sync(&mut self.cache);
                 }
-                return changed;
+                return self.changed(changed);
             };
             for (key, line) in lines {
                 self.index.replace(&mut self.cache, key, line, first.seq);
@@ -213,7 +222,7 @@ impl Colors {
         if changed {
             self.index.sync(&mut self.cache);
         }
-        changed
+        self.changed(changed)
     }
 }
 impl Desktop {
@@ -247,8 +256,11 @@ pub(super) fn styled(
         (
             span.range.clone(),
             HighlightStyle {
-                color: s.fg.map(|c| rgb(c).into()),
-                background_color: s.bg.map(|c| rgb(c).into()),
+                color: s
+                    .fg
+                    .or(s.bg)
+                    .map(|_| appearance::foreground(s.fg, s.bg).into()),
+                background_color: s.bg.map(|c| gpui::rgb(c).into()),
                 font_weight: s.bold.then_some(FontWeight::BOLD),
                 ..Default::default()
             },

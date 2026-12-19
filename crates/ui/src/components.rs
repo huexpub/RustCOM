@@ -1,4 +1,4 @@
-use super::Desktop;
+use super::{Desktop, rgb};
 use gpui::{prelude::*, *};
 pub(super) const BG: u32 = 0x101317;
 pub(super) const PANEL: u32 = 0x171b21;

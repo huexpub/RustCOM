@@ -52,4 +52,4 @@ $env:RUSTCOM_TEST_PYTHON_DIR = (Resolve-Path target/release/plugins/python-echo)
 cargo test --offline --locked -p rustcom-plugin-host optional_python_transport
 ```
 
-打包脚本输出目录含 `plugin.json` 与 `python-echo.exe`，在 RustCOM 的“插件”页导入并启用后，左侧出现 **Python** 页签；该示例仍为 `demo_only`，只在模拟回环下执行。根目录 `./package.ps1` 同时生成 `target/release/packages/python-echo.rcom-plugin` 签名离线包，可通过「插件 → 导入离线包」安装，无需在宿主中嵌入 Python。
+根目录 `./package.ps1` 生成 `target/release/packages/python-echo.rcom-plugin`。在「插件 → 安装签名包」中安装并启用后，左侧出现 **Python** 页签。示例为 `demo_only`，只在模拟回环下执行。示例输出目录供打包和测试使用。

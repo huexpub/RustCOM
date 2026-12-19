@@ -1,5 +1,5 @@
 use rustcom_core::{Config, Session, Status};
-use rustcom_plugin_host::Host;
+use rustcom_plugin_host::{Host, SerialEffect, SerialSurface};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -255,4 +255,63 @@ fn serial_extensions_are_generic_across_v4_to_v6() {
             "api={api} manifest={m}"
         );
     }
+}
+
+#[test]
+fn floating_surface_is_checked_and_invokes_only_declared_actions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = tmp.path().join(EXE);
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "tests/fixtures/stream.rs", "-o"])
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut manifest = manifest(6, true);
+    manifest["serial_extensions"] = json!({
+        "version": 2,
+        "actions": [{"id": "echo", "command": "check", "effect": "control"}],
+        "floating": ["echo"]
+    });
+    fs::write(tmp.path().join("plugin.json"), manifest.to_string()).unwrap();
+    let mut host = Host::at(tmp.path()).unwrap();
+    host.import(tmp.path()).unwrap();
+    host.set_enabled(ID, true).unwrap();
+    let mut uart = Session::open(Config::default()).unwrap();
+    until(|| uart.read(0).status == Status::Connected);
+    host.bind(Some(uart.access()));
+    let generation = uart.access().generation();
+    host.set_serial_grant(ID, SerialEffect::Control, true)
+        .unwrap();
+    assert!(
+        host.invoke_serial_at(ID, SerialSurface::Toolbar, "echo", generation)
+            .is_err()
+    );
+    assert!(
+        host.invoke_serial_at(ID, SerialSurface::Panel("device"), "echo", generation)
+            .is_err()
+    );
+    host.invoke_serial_at(ID, SerialSurface::Floating, "echo", generation)
+        .unwrap();
+    let mut output = None;
+    until(|| {
+        if let Some((id, result)) = host.poll() {
+            assert_eq!(id, ID);
+            output = Some(result.unwrap());
+            return true;
+        }
+        false
+    });
+    assert!(output.unwrap().starts_with("ok:"), "fixture output missing");
+    assert_eq!(uart.owner(), None);
+    host.set_serial_grant(ID, SerialEffect::Control, false)
+        .unwrap();
+    assert!(
+        host.invoke_serial_at(ID, SerialSurface::Floating, "echo", generation)
+            .unwrap_err()
+            .contains("授权")
+    );
+    uart.close();
 }

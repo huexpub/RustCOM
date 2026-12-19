@@ -65,7 +65,7 @@ cargo test --offline --locked -p rustcom-xmodem
 .\examples\xmodem\package.ps1
 ```
 
-打包脚本输出 `target/release/plugins/xmodem`（含 `plugin.json` 与 `rustcom-xmodem.exe`）。根目录 `./package.ps1` 一并生成 `target/release/packages/xmodem.rcom-plugin` 签名离线包，可在「插件 → 导入离线包」预览确认后安装。
+打包脚本输出 `target/release/plugins/xmodem`（含 `plugin.json` 与 `rustcom-xmodem.exe`）。根目录 `./package.ps1` 一并生成 `target/release/packages/xmodem.rcom-plugin` 签名离线包，可在「插件 → 安装签名包」预览确认后安装。
 
 ## 脱离宿主工作区独立构建
 

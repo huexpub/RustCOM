@@ -1,5 +1,4 @@
-use crate::Access;
-use crate::{Host, SerialEffect, SerialExtensions, registry::Entry};
+use crate::{Access, Host, SerialEffect, SerialExtensions, SerialSurface, registry::Entry};
 use rustcom_plugin_api::{
     SERIAL_EXTENSION_VERSION, SERIAL_QUERY_INPUT, SerialResult, valid_fields,
 };
@@ -116,6 +115,17 @@ impl Host {
         action: &str,
         generation: u64,
     ) -> Result<u64, String> {
+        let surface = panel.map_or(SerialSurface::Toolbar, SerialSurface::Panel);
+        self.invoke_serial_at(id, surface, action, generation)
+    }
+
+    pub fn invoke_serial_at(
+        &mut self,
+        id: &str,
+        surface: SerialSurface<'_>,
+        action: &str,
+        generation: u64,
+    ) -> Result<u64, String> {
         if self.connected_for(id)?.generation() != generation {
             return Err("串口会话已变更".into());
         }
@@ -125,15 +135,16 @@ impl Host {
         let ext = self.entries[self.index(id)?]
             .extensions()
             .ok_or("串口扩展不可用")?;
-        let allowed = match panel {
-            Some(key) => {
+        let allowed = match surface {
+            SerialSurface::Panel(key) => {
                 &ext.panels
                     .iter()
                     .find(|p| p.id == key)
                     .ok_or("未知面板")?
                     .actions
             }
-            None => &ext.toolbar,
+            SerialSurface::Toolbar => &ext.toolbar,
+            SerialSurface::Floating => &ext.floating,
         };
         let a = ext
             .actions
@@ -144,10 +155,9 @@ impl Host {
         if !self.serial_granted(id, effect) {
             return Err("当前会话未授权此操作".into());
         }
-        let input = if panel.is_some() {
-            SERIAL_QUERY_INPUT
-        } else {
-            ""
+        let (panel, input) = match surface {
+            SerialSurface::Panel(key) => (Some(key.to_owned()), SERIAL_QUERY_INPUT),
+            SerialSurface::Toolbar | SerialSurface::Floating => (None, ""),
         };
         let command = a.command.clone();
         self.invoke(id, &command, input)?;
@@ -155,7 +165,7 @@ impl Host {
             plugin: id.into(),
             generation,
             call_id: self.sequence,
-            panel: panel.map(str::to_owned),
+            panel,
             effect,
         });
         Ok(self.sequence)
