@@ -4,12 +4,6 @@ on:
   push:
     branches: [main, master]
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish a new stable version from the default branch
-        type: boolean
-        required: true
-        default: false
 
 permissions:
   contents: read
@@ -30,41 +24,26 @@ jobs:
         shell: pwsh
     env:
       CARGO_TERM_COLOR: always
-      RUSTCOM_UPDATE_KEY: ${{ vars.RUSTCOM_UPDATE_KEY }}
-      RUSTCOM_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
-      PUBLISH: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'push' && vars.RUSTCOM_AUTO_RELEASE == 'true') }}
+      RUSTCOM_RELEASE_API_URL: https://api.github.com/repos/${{ github.repository }}/releases/latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Check stable version and existing releases
+      - name: Choose time-based release tag
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/github-release.ps1 -Phase Plan
 
-      - name: Test public workspace and build Windows x64
-        if: steps.plan.outputs.build == 'true'
+      - name: Test workspace and build Windows x64
+        env:
+          RUSTCOM_RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+          RUSTCOM_BUILD_VERSION: ${{ steps.plan.outputs.tag }}
         run: ./scripts/github-release.ps1 -Phase Build
 
-      - name: Sign update manifest
-        if: steps.plan.outputs.build == 'true' && env.PUBLISH == 'true'
-        env:
-          RUSTCOM_UPDATE_KEY_B64: ${{ secrets.RUSTCOM_UPDATE_KEY_B64 }}
-        run: ./scripts/github-release.ps1 -Phase Sign
-
-      - name: Publish only the executable and signed manifest
-        if: steps.plan.outputs.build == 'true' && env.PUBLISH == 'true'
+      - name: Publish single rustcom.exe
         env:
           GH_TOKEN: ${{ github.token }}
+          RUSTCOM_RELEASE_TAG: ${{ steps.plan.outputs.tag }}
         run: ./scripts/github-release.ps1 -Phase Publish
-
-      - name: Save manual test build
-        if: github.event_name == 'workflow_dispatch' && env.PUBLISH != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: RustCOM-windows-x86_64-test
-          path: target/release/rustcom.exe
-          if-no-files-found: error
-          retention-days: 7

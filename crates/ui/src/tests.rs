@@ -1206,15 +1206,10 @@ impl Desktop {
                                 assert!(logs.iter().any(|log| &*log.events[0].bytes == b"live"));
                                 s.page=Page::Settings;
                                 s.settings_tab=SettingsTab::Updates;
-                                if let Some(feed)=std::env::var_os("RUSTCOM_TEST_APP_FEED") {
-                                    s.check_updates(Some(feed.into()),cx);
-                                }
                             }
                             33 if !s.updates.busy => {
-                                if std::env::var_os("RUSTCOM_TEST_APP_FEED").is_some() {s.download_update(cx);}
                             }
                             34 if !s.updates.busy => {
-                                if std::env::var_os("RUSTCOM_TEST_APP_FEED").is_some() {assert!(s.update_ready());}
                                 SMOKE_OK.store(true, std::sync::atomic::Ordering::SeqCst);
                                 return true;
                             }

@@ -1,17 +1,31 @@
 use super::*;
 use reqwest::blocking::Client;
-use rustcom_plugin_host::updates::{self as feed, APP, MAX_FEED, Release};
-use std::{fs::File, io::Read, path::Path};
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+use rustcom_plugin_host::updates::{
+    self as feed, MAX_FEED, MAX_RELEASE_JSON, MainRelease, Release,
+};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+pub(super) const BUILD_VERSION: &str = match option_env!("RUSTCOM_BUILD_VERSION") {
+    Some(value) => value,
+    None => env!("CARGO_PKG_VERSION"),
+};
+pub(super) const MAIN_RELEASE_API: &str = match option_env!("RUSTCOM_RELEASE_API_URL") {
+    Some(value) => value,
+    None => "https://api.github.com/repos/huexpub/RustCOM/releases/latest",
+};
+
 type Sources = Vec<(String, String, String)>;
 #[derive(Default)]
 pub(super) struct Center {
-    pub url: String,
     pub automatic: bool,
     pub started: bool,
     pub(super) busy: bool,
     message: String,
-    available: Option<(Release, Option<PathBuf>)>,
+    available: Option<MainRelease>,
     staged: Option<Staged>,
     plugins: Vec<String>,
     epoch: u64,
@@ -24,14 +38,10 @@ struct Staged {
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+
 fn get(url: &str, timeout: u64) -> Result<impl Read, String> {
     let url = feed::https(url)?;
-    if url
-        .host_str()
-        .is_some_and(|host| host.ends_with(".invalid"))
-    {
-        return Err("示例地址尚未部署，请选择本地清单".into());
-    }
+    let api = url.host_str() == Some("api.github.com");
     let client = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(5))
@@ -39,13 +49,24 @@ fn get(url: &str, timeout: u64) -> Result<impl Read, String> {
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .map_err(err)?;
-    let response = client.get(url).send().map_err(|e| err(e.without_url()))?;
+    let mut request = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "RustCOM");
+    if api {
+        request = request.header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    }
+    let response = request.send().map_err(|e| err(e.without_url()))?;
     if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
+        let status = response.status();
+        if api && status == reqwest::StatusCode::NOT_FOUND {
+            return Err("尚无公开的 GitHub Release".into());
+        }
+        return Err(format!("HTTP {status}"));
     }
     Ok(response)
 }
-fn check(input: impl Read, target: &str, current: &str) -> Result<Option<Release>, String> {
+
+fn signed_feed(input: impl Read, target: &str, current: &str) -> Result<Option<Release>, String> {
     let mut data = Vec::new();
     input
         .take(MAX_FEED + 1)
@@ -53,10 +74,42 @@ fn check(input: impl Read, target: &str, current: &str) -> Result<Option<Release
         .map_err(err)?;
     Release::check(&data, target, current)
 }
+
+fn write_release_json(root: &Path, data: &[u8]) -> io::Result<PathBuf> {
+    fs::create_dir_all(root)?;
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    let path = root.join("update-release.json");
+    temp.persist(&path).map_err(|e| e.error)?;
+    Ok(path)
+}
+
+fn save_release_json(data: &[u8]) {
+    if let Some(root) = preferences::root() {
+        let _ = write_release_json(&root, data);
+    }
+}
+
+fn fetch_main_release() -> Result<Option<MainRelease>, String> {
+    let mut data = Vec::new();
+    get(MAIN_RELEASE_API, 12)?
+        .take(MAX_RELEASE_JSON + 1)
+        .read_to_end(&mut data)
+        .map_err(err)?;
+    if data.len() as u64 > MAX_RELEASE_JSON {
+        return Err("Release 信息超过 256 KiB".into());
+    }
+    let result = MainRelease::check(&data, BUILD_VERSION)?;
+    save_release_json(&data);
+    Ok(result)
+}
+
 enum Report {
-    Main(Option<Release>),
+    Main(Option<MainRelease>),
     Plugin(String),
 }
+
 fn local_report(path: &Path, sources: &Sources) -> Result<Report, String> {
     let mut data = Vec::new();
     File::open(path)
@@ -68,33 +121,19 @@ fn local_report(path: &Path, sources: &Sources) -> Result<Report, String> {
         return Err("更新清单超过 64 KiB".into());
     }
     let release: Release = serde_json::from_slice(&data).map_err(err)?;
-    if let Some(id) = release.target.strip_prefix("plugin:") {
-        let (_, current, _) = sources
-            .iter()
-            .find(|(name, _, _)| name == id)
-            .ok_or("请先安装并启用声明更新地址的对应插件")?;
-        let result = Release::check(&data, &release.target, current)?;
-        return Ok(Report::Plugin(plugin_result(id, current, Ok(result))));
-    }
-    Release::check(&data, APP, VERSION).map(Report::Main)
-}
-fn main_feed(url: &str) -> Result<Report, String> {
-    if url.is_empty() {
-        return Err("未设置主程序更新地址，可选择本地清单。".into());
-    }
-    let release = check(get(url, 12)?, APP, VERSION)?;
-    if release.as_ref().is_some_and(|r| r.url == "rustcom.exe") {
-        return Err("线上清单必须提供 HTTPS 下载地址".into());
-    }
-    Ok(Report::Main(release))
-}
-fn stage(release: &Release, local: Option<&Path>) -> Result<Staged, String> {
-    let input: Box<dyn Read> = if release.url == "rustcom.exe" {
-        let dir = local.and_then(Path::parent).ok_or("缺少离线清单目录")?;
-        Box::new(File::open(dir.join("rustcom.exe")).map_err(err)?)
-    } else {
-        Box::new(get(&release.url, 180)?)
+    let Some(id) = release.target.strip_prefix("plugin:") else {
+        return Err("主程序更新直接检查 GitHub Release，无需本地清单".into());
     };
+    let (_, current, _) = sources
+        .iter()
+        .find(|(name, _, _)| name == id)
+        .ok_or("请先安装并启用声明更新地址的对应插件")?;
+    let result = Release::check(&data, &release.target, current)?;
+    Ok(Report::Plugin(plugin_result(id, current, Ok(result))))
+}
+
+fn stage(release: &MainRelease) -> Result<Staged, String> {
+    let input = get(&release.url, 180)?;
     let dir = tempfile::tempdir().map_err(err)?;
     let path = dir.path().join("rustcom.exe");
     let mut out = File::create_new(&path).map_err(err)?;
@@ -116,6 +155,7 @@ fn stage(release: &Release, local: Option<&Path>) -> Result<Staged, String> {
         _dir: dir,
     })
 }
+
 fn plugin_result(id: &str, current: &str, result: Result<Option<Release>, String>) -> String {
     match result {
         Ok(Some(new)) => format!(
@@ -126,20 +166,17 @@ fn plugin_result(id: &str, current: &str, result: Result<Option<Release>, String
         Err(e) => format!("{id}   检查失败 · {e}"),
     }
 }
+
 impl Desktop {
-    #[cfg(test)]
-    pub(super) fn update_ready(&self) -> bool {
-        self.updates.staged.is_some()
-    }
     pub(super) fn invalidate_plugin_updates(&mut self) {
         self.updates.epoch = self.updates.epoch.wrapping_add(1);
         self.updates.plugins.clear();
     }
+
     pub(super) fn check_updates(&mut self, local: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.updates.busy {
             return;
         }
-        let url = self.updates.url.clone();
         self.updates.busy = true;
         self.updates.available = None;
         self.updates.staged = None;
@@ -153,7 +190,7 @@ impl Desktop {
         let task = cx.background_spawn(async move {
             let result = match &local {
                 Some(path) => local_report(path, &sources),
-                None => main_feed(&url),
+                None => fetch_main_release().map(Report::Main),
             };
             (result, local)
         });
@@ -165,14 +202,14 @@ impl Desktop {
                 state.message = match result {
                     Ok(Report::Main(Some(new))) => {
                         let msg = format!(
-                            "发现 RustCOM v{} · {:.1} MiB · 清单签名有效",
+                            "发现 RustCOM {} · {:.1} MiB",
                             new.version,
                             new.size as f64 / 1048576.
                         );
-                        state.available = Some((new, local));
+                        state.available = Some(new);
                         msg
                     }
-                    Ok(Report::Main(None)) => "已是最新版本".into(),
+                    Ok(Report::Main(None)) => format!("已是最新版本（当前 {BUILD_VERSION}）"),
                     Ok(Report::Plugin(line)) => {
                         state.epoch = state.epoch.wrapping_add(1);
                         state.plugins = vec![line];
@@ -180,7 +217,7 @@ impl Desktop {
                     }
                     Err(e) => e,
                 };
-                if state.available.is_some() {
+                if state.available.is_some() && local.is_none() {
                     let msg = state.message.clone();
                     s.notify_event("更新中心", msg, None);
                 }
@@ -189,6 +226,7 @@ impl Desktop {
         })
         .detach();
     }
+
     fn check_plugin_updates(&mut self, sources: Sources, epoch: u64, cx: &mut Context<Self>) {
         self.updates.plugins.clear();
         if sources.is_empty() {
@@ -211,7 +249,7 @@ impl Desktop {
                 }
                 let task = cx.background_spawn(async move {
                     let result = get(&url, 8)
-                        .and_then(|input| check(input, &format!("plugin:{id}"), &version));
+                        .and_then(|input| signed_feed(input, &format!("plugin:{id}"), &version));
                     let found = matches!(result, Ok(Some(_)));
                     (plugin_result(&id, &version, result), found)
                 });
@@ -234,12 +272,13 @@ impl Desktop {
         })
         .detach();
     }
+
     fn pick_update(&mut self, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择签名更新清单 (.json)".into()),
+            prompt: Some("选择插件更新清单 (.json)".into()),
         });
         cx.spawn(async move |weak, cx| {
             let picked = picker.await;
@@ -258,16 +297,17 @@ impl Desktop {
         })
         .detach();
     }
+
     pub(super) fn download_update(&mut self, cx: &mut Context<Self>) {
         if self.updates.busy {
             return;
         }
-        let Some((release, local)) = self.updates.available.clone() else {
+        let Some(release) = self.updates.available.clone() else {
             return;
         };
         self.updates.busy = true;
-        self.updates.message = "正在读取并校验主程序…".into();
-        let task = cx.background_spawn(async move { stage(&release, local.as_deref()) });
+        self.updates.message = "正在下载并校验主程序…".into();
+        let task = cx.background_spawn(async move { stage(&release) });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |s, cx| {
@@ -276,8 +316,8 @@ impl Desktop {
                     Ok(staged) => {
                         s.updates.staged = Some(staged);
                         format!(
-                            "v{} 校验通过。安装将退出程序并重新启动。",
-                            s.updates.available.as_ref().unwrap().0.version
+                            "{} 校验通过。安装将退出程序并重新启动。",
+                            s.updates.available.as_ref().unwrap().version
                         )
                     }
                     Err(e) => format!("校验或下载失败 · {e}"),
@@ -287,6 +327,7 @@ impl Desktop {
         })
         .detach();
     }
+
     fn restart_updated(&mut self, cx: &mut Context<Self>) {
         let Some(staged) = &self.updates.staged else {
             return;
@@ -304,6 +345,7 @@ impl Desktop {
             Err(e) => self.updates.message = e,
         }
     }
+
     pub(super) fn updates_view(&self, cx: &Context<Self>) -> Div {
         let state = &self.updates;
         let mut actions = row().gap_2();
@@ -319,7 +361,7 @@ impl Desktop {
                 .child(Self::button(
                     cx,
                     "update-local",
-                    "选择本地清单",
+                    "导入插件清单",
                     false,
                     |s, _, cx| s.pick_update(cx),
                 ));
@@ -331,15 +373,11 @@ impl Desktop {
                     true,
                     |s, _, cx| s.restart_updated(cx),
                 ));
-            } else if let Some((release, _)) = &state.available {
+            } else if state.available.is_some() {
                 actions = actions.child(Self::button(
                     cx,
                     "update-download",
-                    if release.url == "rustcom.exe" {
-                        "校验本地程序"
-                    } else {
-                        "下载并校验"
-                    },
+                    "下载并校验",
                     true,
                     |s, _, cx| s.download_update(cx),
                 ));
@@ -352,7 +390,7 @@ impl Desktop {
             .child(
                 row()
                     .gap_3()
-                    .child(format!("RustCOM  v{VERSION}"))
+                    .child(format!("RustCOM  {BUILD_VERSION}"))
                     .child(Self::button(
                         cx,
                         "update-automatic",
@@ -366,9 +404,9 @@ impl Desktop {
                     )),
             )
             .child(muted(
-                "主程序更新清单 · HTTPS 地址（可留空，请勿填写访问令牌）",
+                "主程序：启动时检查 GitHub 最新 Release，仅下载单个 rustcom.exe",
             ))
-            .child(Input::new(&self.update_input))
+            .child(muted(format!("发布地址 · {MAIN_RELEASE_API}")))
             .child(actions)
             .child(muted(state.message.clone()))
             .child(div().h(px(1.)).bg(rgb(LINE)))
@@ -384,6 +422,16 @@ impl Desktop {
                     .children(state.plugins.iter().cloned().map(muted)),
             )
     }
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn latest_release_json_is_cached_in_user_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = br#"{"tag_name":"26.12.20.11","assets":[]}"#;
+    let path = write_release_json(dir.path(), data).unwrap();
+    assert_eq!(path.file_name().unwrap(), "update-release.json");
+    assert_eq!(std::fs::read(path).unwrap(), data);
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ exchange/write/read, control lines, view panels, and result/error completion.
 The transport (bounded 64 KiB JSON Lines on stdio or injected streams) is kept
 separate from protocol state in ``JsonLines`` and ``PluginClient``.
 
-Assessment: RustCOM does not bundle or embed a Python runtime. Optional Python
+Note: RustCOM does not bundle or embed a Python runtime. Optional Python
 plugins package themselves as a standalone executable (for example with
 PyInstaller via ``package.ps1``), while native plugins use
 ``rustcom-plugin-sdk``. Keeping this helper stdlib-only means a packaged

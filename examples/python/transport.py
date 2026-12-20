@@ -1,8 +1,8 @@
-"""RustCOM API v2 compatibility demo. Keep protocol parsing in the tool, and port ownership in RustCOM.
+"""RustCOM API v2 demo. Keep protocol parsing in the tool, and port ownership in RustCOM.
 
-This demo keeps its original manifest (API v2, ``rustcom.python-echo``) and
-output while using the reusable stdlib client in ``rustcom_plugin.py``.
-Assessment: RustCOM does not embed a Python runtime; optional Python plugins
+This demo uses its manifest (API v2, ``rustcom.python-echo``) and reuses the
+standard-library client in ``rustcom_plugin.py``.
+Note: RustCOM does not embed a Python runtime; optional Python plugins
 ship their own standalone executable (see package.ps1 / PyInstaller), and
 native plugins use rustcom-plugin-sdk.
 """

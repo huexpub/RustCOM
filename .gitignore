@@ -1,5 +1,6 @@
 /target/
 /private/
+# 旧私有插件路径保留忽略，防止残留或误提交；新目录为 /private/plugins/
 /private-plugins/
 *.rcom-plugin
 *.pk8

@@ -1,4 +1,4 @@
-param([string]$SigningKey = '', [string]$UpdateUrl = 'rustcom.exe', [string]$UpdateSigningKey = '')
+param([string]$SigningKey = '')
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -31,11 +31,6 @@ try {
     }
     $packages = Join-Path $target 'release/packages'
     New-Item -ItemType Directory -Path $packages -Force | Out-Null
-    if (-not $UpdateSigningKey) { $UpdateSigningKey = $SigningKey }
-    $metadata = cargo metadata $locked $offline --no-deps --format-version 1 | ConvertFrom-Json
-    $version = ($metadata.packages | Where-Object { $_.name -eq 'rustcom' }).version
-    & $packer feed rustcom $version $UpdateUrl (Join-Path $target 'release/rustcom.exe') $UpdateSigningKey (Join-Path $target 'release/latest.json')
-    if ($LASTEXITCODE) { throw 'Update feed signing failed' }
     foreach ($name in 'crc16', 'xmodem', 'python-echo') {
         $plugin = Join-Path $target "release/plugins/$name"
         $output = Join-Path $packages "$name.rcom-plugin"

@@ -119,7 +119,6 @@ struct Desktop {
     panel: SerialPanel,
     settings_tab: SettingsTab,
     updates: updates::Center,
-    update_input: Entity<InputState>,
     preferences: preferences::Store,
     record_default: bool,
     appearance: appearance::Mode,

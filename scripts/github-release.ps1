@@ -1,6 +1,6 @@
 # Windows PowerShell 5.1 / PowerShell 7. Run separate phases to isolate credentials.
 param(
-    [Parameter(Mandatory)] [ValidateSet('Plan','Build','Sign','Publish')] [string]$Phase
+    [Parameter(Mandatory)] [ValidateSet('Plan','Build','Publish')] [string]$Phase
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -10,94 +10,73 @@ function Invoke-CheckedCommand([string]$Program, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with $LASTEXITCODE" }
 }
 
-function Get-StableVersion([string]$Text) {
-    if ($Text -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
-        throw "Expected stable major.minor.patch version, got $Text"
+function Get-GhLines([string[]]$Arguments) {
+    $lines = & gh @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "gh exited with $LASTEXITCODE" }
+    return @($lines | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+}
+
+function ConvertTo-ReleaseTag([string]$Text) {
+    if ($Text -cnotmatch '^[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])\.[0-9]{2}$') {
+        throw "Release tag must use YY.MM.DD.HH format (example 26.12.20.11), got $Text"
     }
-    return [version]$Text
+    return [version]::Parse($Text)
 }
 
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     $repo = $env:GITHUB_REPOSITORY
     if ($repo -notmatch '^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$') { throw 'Missing or invalid GITHUB_REPOSITORY' }
-    $publishing = $env:PUBLISH -eq 'true'
-    if ($Phase -in 'Sign','Publish' -and !$publishing) { throw 'Publishing is disabled' }
-    $key = $env:RUSTCOM_UPDATE_KEY
-    if ($publishing -and $key -notmatch '^[a-fA-F0-9]{64}$') { throw 'Set RUSTCOM_UPDATE_KEY to the 64 hex digits of the public key' }
-    if (!$key) { Remove-Item Env:RUSTCOM_UPDATE_KEY -ErrorAction SilentlyContinue }
-    $expectedFeed = "https://github.com/$repo/releases/latest/download/latest.json"
-    if ($env:RUSTCOM_UPDATE_URL -cne $expectedFeed) { throw 'Incorrect RUSTCOM_UPDATE_URL' }
     $exe = 'target/release/rustcom.exe'
-    $tool = 'target/release/plugin-pack.exe'
-    $feed = 'target/release/latest.json'
     if ($Phase -eq 'Plan') {
-        $metadata = (Invoke-CheckedCommand cargo @('metadata','--locked','--no-deps','--format-version','1')) | ConvertFrom-Json
-        $version = ($metadata.packages | Where-Object { $_.name -eq 'rustcom' }).version
-        if (($metadata.packages | Where-Object { $_.name -eq 'rustcom-ui' }).version -cne $version) { throw 'Desktop and UI versions differ' }
-        $current = Get-StableVersion $version
-        $resource = Get-Content -Raw apps/desktop/rustcom.rc
-        foreach ($field in 'FILEVERSION','PRODUCTVERSION') {
-            if ($resource -cnotmatch "(?m)^$field\s+$($version.Replace('.',',')),0\s*$") { throw "Update $field in rustcom.rc to $version" }
+        $known = @{}
+        $max = $null
+        foreach ($raw in @(Get-GhLines @('api', "repos/$repo/tags?per_page=100", '--paginate', '--jq', '.[].name'))) {
+            $existing = $raw.Trim()
+            try { $parsed = ConvertTo-ReleaseTag $existing } catch { continue }
+            $known[$existing] = $true
+            if ($null -eq $max -or $parsed -gt $max) { $max = $parsed }
         }
-        foreach ($field in 'FileVersion','ProductVersion') {
-            if (!$resource.Contains(('VALUE "{0}", "{1}\0"' -f $field,$version))) { throw "Update $field in rustcom.rc to $version" }
+        $zone = [TimeZoneInfo]::FindSystemTimeZoneById('China Standard Time')
+        $now = [TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $zone)
+        $invariant = [Globalization.CultureInfo]::InvariantCulture
+        $prefix = $now.ToString('yy.MM.dd', $invariant)
+        $last = [int]$now.Hour
+        while ($true) {
+            if ($last -gt 99) { throw 'No free release tag remains for today' }
+            $candidate = "$prefix.$($last.ToString('00', $invariant))"
+            $parsed = [version]::Parse($candidate)
+            if (!$known.ContainsKey($candidate) -and ($null -eq $max -or $parsed -gt $max)) { break }
+            $last++
         }
-        $build = 'true'
-        if ($publishing) {
-            $tags = Invoke-CheckedCommand gh @('api',"repos/$repo/tags?per_page=100",'--paginate','--jq','.[].name')
-            foreach ($tagName in $tags) {
-                if ($tagName -cmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$' -and (Get-StableVersion $Matches[1]) -ge $current) {
-                    Write-Host "Skipping v$version because $tagName already exists."
-                    $build = 'false'
-                    break
-                }
-            }
-        }
-        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "build=$build" -Encoding utf8
-        Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTCOM_RELEASE_VERSION=$version" -Encoding utf8
-        Write-Host "RustCOM v$version, publish=$publishing, build=$build"
+        $tag = $candidate
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding utf8
+        Write-Host "Release tag: $tag"
         return
     }
-    $version = $env:RUSTCOM_RELEASE_VERSION
-    [void](Get-StableVersion $version)
-    $tag = "v$version"
-    $url = "https://github.com/$repo/releases/download/$tag/rustcom.exe"
+
+    $tag = $env:RUSTCOM_RELEASE_TAG
+    [void](ConvertTo-ReleaseTag $tag)
     if ($Phase -eq 'Build') {
+        if ($env:RUSTCOM_BUILD_VERSION -cne $tag) { throw 'RUSTCOM_BUILD_VERSION must match the release tag' }
+        $expectedApi = "https://api.github.com/repos/$repo/releases/latest"
+        if ($env:RUSTCOM_RELEASE_API_URL -cne $expectedApi) { throw 'Incorrect RUSTCOM_RELEASE_API_URL' }
         Invoke-CheckedCommand rustc @('-Vv')
-        Invoke-CheckedCommand cargo @('test','--locked','--workspace')
-        Invoke-CheckedCommand cargo @('build','--locked','--release','-p','rustcom','-p','rustcom-plugin-host','--bin','rustcom','--bin','plugin-pack')
+        Invoke-CheckedCommand cargo @('test', '--locked', '--workspace')
+        Invoke-CheckedCommand cargo @('build', '--locked', '--release', '-p', 'rustcom', '--bin', 'rustcom')
         return
     }
-    if ($Phase -eq 'Sign') {
-        if (!$env:RUSTCOM_UPDATE_KEY_B64) { throw 'Missing RUSTCOM_UPDATE_KEY_B64 secret' }
-        $bytes = [Convert]::FromBase64String($env:RUSTCOM_UPDATE_KEY_B64)
-        Remove-Item Env:RUSTCOM_UPDATE_KEY_B64
-        $temp = Join-Path $env:RUNNER_TEMP ("rustcom-" + [guid]::NewGuid().ToString('N') + '.pk8')
-        try {
-            [IO.File]::WriteAllBytes($temp,$bytes)
-            $actual = Invoke-CheckedCommand $tool @('public',$temp)
-            if ($actual -ne $key) { throw 'Signing secret and compiled update public key do not match' }
-            Invoke-CheckedCommand $tool @('feed','rustcom',$version,$url,$exe,$temp,$feed)
-        } finally {
-            [Array]::Clear($bytes,0,$bytes.Length)
-            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
-        }
-    }
-    $manifest = Get-Content -Raw -LiteralPath $feed | ConvertFrom-Json
-    if ($manifest.schema -ne 1 -or $manifest.target -cne 'rustcom' -or $manifest.platform -cne 'windows-x86_64' -or
-        $manifest.version -cne $version -or $manifest.url -cne $url -or $manifest.signature -cnotmatch '^[a-f0-9]{128}$' -or
-        $manifest.size -ne (Get-Item $exe).Length -or $manifest.sha256 -ne (Get-FileHash $exe -Algorithm SHA256).Hash) {
-        throw 'Release manifest does not match the Windows executable'
-    }
-    if ($Phase -eq 'Publish') {
-        if ($env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Missing GitHub commit SHA' }
-        $head = Invoke-CheckedCommand gh @('api',"repos/$repo/commits/$($env:GITHUB_REF_NAME)",'--jq','.sha')
-        if ($head -cne $env:GITHUB_SHA) { throw 'Branch advanced during the build. Publish the newer commit instead.' }
-        # A draft keeps the previous latest release live until both assets have uploaded.
-        Invoke-CheckedCommand gh @('release','create',$tag,$exe,$feed,'--repo',$repo,'--target',$env:GITHUB_SHA,'--draft','--title',"RustCOM $tag",'--notes',"Windows x64 | SHA-256: $($manifest.sha256)")
-        Invoke-CheckedCommand gh @('release','edit',$tag,'--repo',$repo,'--draft=false','--latest')
-    }
+
+    if ($env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'Missing GitHub commit SHA' }
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Missing release executable' }
+    $size = (Get-Item -LiteralPath $exe).Length
+    if ($size -le 0 -or $size -gt 256MB) { throw 'Release executable is empty or larger than 256 MiB' }
+    $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "Publishing $tag ($size bytes, SHA-256 $hash)"
+    Invoke-CheckedCommand gh @(
+        'release', 'create', $tag, $exe, '--repo', $repo, '--target', $env:GITHUB_SHA,
+        '--title', "RustCOM $tag", '--notes', "RustCOM $tag | Windows x64 | SHA-256: $hash", '--latest'
+    )
 } finally {
     Pop-Location
 }

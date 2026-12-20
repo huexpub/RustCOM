@@ -70,4 +70,5 @@ cargo test --offline -p rustcom-plugin-sdk
 cargo clippy --offline -p rustcom-plugin-sdk --no-deps -- -D warnings
 ```
 
-See `examples/xmodem/README.md` for the standalone build check.
+See `../../docs/plugin-guide.md` for the full plugin authoring guide and
+`examples/xmodem/README.md` for a complete standalone example.

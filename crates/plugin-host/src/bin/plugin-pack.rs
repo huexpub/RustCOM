@@ -9,7 +9,7 @@ use rustcom_plugin_host::package;
 use std::{env, fs, io::Write, path::PathBuf, process::ExitCode};
 
 const USAGE: &str = "用法:
-  plugin-pack feed <rustcom|plugin:ID> <version> <url|rustcom.exe> <file> <private-key.pk8> <output.json>
+  plugin-pack feed <plugin:ID> <version> <url> <file> <private-key.pk8> <output.json>
   plugin-pack keygen <private-key.pk8>
   plugin-pack public <private-key.pk8>
   plugin-pack pack <plugin-dir> <private-key.pk8> <output.rcom-plugin>";

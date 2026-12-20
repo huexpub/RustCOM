@@ -37,19 +37,7 @@ impl Desktop {
         let (preferences, warning) = preferences::Store::load();
         let initial = preferences.saved.clone();
         let mut updates = updates::Center::default();
-        updates.url = initial.update_url;
         updates.automatic = initial.auto_updates;
-        let update_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://…/latest.json"));
-        update_input.update(cx, |input, cx| {
-            input.set_value(updates.url.clone(), window, cx)
-        });
-        cx.subscribe(&update_input, |s, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                s.updates.url = s.update_input.read(cx).value().trim().to_string();
-            }
-        })
-        .detach();
         let initial_filter = initial.port_filter;
         cx.on_release(|this, _| this.flush_preferences()).detach();
         cx.on_app_quit(|this, _| {
@@ -119,7 +107,6 @@ impl Desktop {
             plugins: plugins::PluginPage::new(window, cx),
             device: Default::default(),
             updates,
-            update_input,
             settings_tab: SettingsTab::Filter,
             preferences,
             record_default: initial.record_default,

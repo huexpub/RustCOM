@@ -25,7 +25,6 @@ pub(super) struct Preferences {
     pub(super) binary: bool,
     pub(super) tx_hex: bool,
     pub(super) ending: usize,
-    pub(super) update_url: String,
     pub(super) auto_updates: bool,
     pub(super) record_default: bool,
     pub(super) appearance: appearance::Mode,
@@ -43,7 +42,6 @@ impl Default for Preferences {
             binary: false,
             tx_hex: false,
             ending: 0,
-            update_url: option_env!("RUSTCOM_UPDATE_URL").unwrap_or_default().into(),
             auto_updates: true,
             record_default: false,
             appearance: Default::default(),
@@ -181,7 +179,6 @@ impl Desktop {
             binary: self.archive.live_binary(self.binary),
             tx_hex: self.tx_hex,
             ending: self.ending,
-            update_url: self.updates.url.clone(),
             auto_updates: self.updates.automatic,
             record_default: self.record_default,
             appearance: self.appearance,
@@ -241,7 +238,6 @@ mod tests {
             binary: true,
             tx_hex: true,
             ending: 3,
-            update_url: "https://example.org/latest.json".into(),
             auto_updates: false,
             record_default: true,
             appearance: appearance::Mode::Light,
@@ -262,7 +258,7 @@ mod tests {
         assert!(read(&path).is_err());
         fs::write(
             &path,
-            r#"{"ending":100,"idle_ms":999,"binary":true,"profiles":{"COM1":{"port":"COM2"}}}"#,
+            r#"{"ending":100,"idle_ms":999,"binary":true,"profiles":{"COM1":{"port":"COM2"}},"update_url":"https://old.example/latest.json","auto_updates":false}"#,
         )
         .unwrap();
         let prefs = read(&path).unwrap();
@@ -271,6 +267,7 @@ mod tests {
         assert_eq!(prefs.idle_ms, 50);
         assert_eq!(prefs.ending, 0);
         assert!(!prefs.record_default);
+        assert!(!prefs.auto_updates);
     }
 
     #[core::prelude::v1::test]

@@ -1,10 +1,10 @@
 #include <winres.h>
 
-1 ICON "assets\\rustcom.ico"
+1 ICON "__RUSTCOM_ICON__"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION __RUSTCOM_VERSION_COMMA__
+PRODUCTVERSION __RUSTCOM_VERSION_COMMA__
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -14,11 +14,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "RustCOM\0"
             VALUE "FileDescription", "RustCOM UART Debugger\0"
-            VALUE "FileVersion", "0.1.0\0"
+            VALUE "FileVersion", "__RUSTCOM_VERSION_STRING__"
             VALUE "InternalName", "rustcom\0"
             VALUE "OriginalFilename", "rustcom.exe\0"
             VALUE "ProductName", "RustCOM\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "ProductVersion", "__RUSTCOM_VERSION_STRING__"
         END
     END
     BLOCK "VarFileInfo"

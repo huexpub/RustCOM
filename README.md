@@ -1,110 +1,187 @@
-# RustCOM
+<div align="center">
+  <img src="crates/ui/assets/rustcom.png" width="112" alt="RustCOM logo" />
+  <h1>RustCOM</h1>
+  <p><strong>Windows 串口调试与可扩展插件工作台</strong></p>
+  <p>Rust + Tokio + GPUI · 多端口共享会话 · 原生日志工作台 · 独立进程插件体系</p>
+  <p>
+    <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square"></a>
+    <img alt="Rust 1.100.0" src="https://img.shields.io/badge/Rust-1.100.0-orange?style=flat-square&logo=rust&logoColor=white">
+    <img alt="Windows x64" src="https://img.shields.io/badge/Platform-Windows%20x64-0078D4?style=flat-square&logo=windows&logoColor=white">
+  </p>
+  <p>
+    <a href="docs/plugin-guide.md">插件开发</a> ·
+    <a href="docs/protocol.md">协议参考</a> ·
+    <a href="docs/features.md">功能与使用</a> ·
+    <a href="docs/updates.md">更新</a> ·
+    <a href="docs/README.md">文档目录</a>
+  </p>
+</div>
 
-Windows 串口调试与插件工作台，Rust + Tokio + GPUI。工作区分离桌面入口、界面、串口核心、插件协议和进程宿主，示例插件独立构建。
+![RustCOM 主界面：串口日志、高亮、自动记录与缩略图](docs/screenshots/main.png)
 
-[右侧工作区与标注](docs/architecture/06-workbench.md) · [架构与插件设计](docs/architecture/README.md) · [工作区分层](docs/architecture/01-workspace.md) · [串口共享方案](docs/architecture/02-serial.md) · [实施计划](docs/architecture/03-plan.md) · [串口插件协议与验收](docs/architecture/05-serial-plugins.md) · [公共同步与自动发布](docs/architecture/08-release.md)
+## 亮点
 
-串口日志达到 32 行后，日志区右侧自动显示[缩略图](docs/architecture/06-workbench.md#日志缩略图)。点击或拖动可回看历史，橙色标记表示搜索命中，点击「跟随」回到最新记录。右栏「运行」显示人工发送队列、插件等待票据、当前事务、失败隔离和所有共享端口。插件清单可在 `serial_extensions` v2 声明被动设备匹配与浮动快捷动作：识别只读取当前会话已有的 RX 和 USB 元数据，不额外打开串口或启动插件进程；浮动入口位于日志右缘、缩略图左侧，保留插件独立页签，执行仍须右栏授权并走现有确认与事务队列。
+RustCOM 把串口终端、日志分析工具和可扩展插件放进同一个原生 Windows 桌面程序。只安装主程序时即可完成日常串口调试；需要专用工具时，通过公开协议安装独立的签名插件，无需修改或重新编译主体。
 
-## 插件框架与公共示例
+### 串口调试
 
-RustCOM 是开源串口工作台与插件宿主。插件以当前用户权限运行，只启用可信程序；启用后左侧页签紧跟在「串口」下方出现，其名称来自清单 `tab` 或插件名称。管理页只负责安装签名包、信任启用、禁用、移除、预览与回滚，操作、分组表单与面板集中在插件自有工具页。支持离线命令、只读观察、原生表格与行内标注、API v4 分组与声明式字段（文本/HEX/文件/目录选择）、破坏性命令二次确认、命令期限、人工待发队列与事务内 DTR/RTS、API v5 流式读取，以及 API v6 共享 FIFO 排队、事务内波特率切换与输入清空。串口会话按端口共享：串口页与每个插件可各自选择跟随串口页或固定其他端口；同端口同参数共享一个 Core 会话与事务调度，不同端口可同时打开并并行运行。Rust SDK 位于 `crates/plugin-sdk`，Python 协议客户端与通用 pySerial 兼容适配位于 `examples/python`。
+- 自动枚举串口，读取设备名称、厂商、USB VID/PID，支持按名称/厂商/端口做包含和排除正则过滤，默认隐藏蓝牙虚拟端口。
+- 支持波特率、数据位、校验位、停止位和流控，UTF-8 与 HEX 发送，行尾选择，DTR/RTS 控制线和模拟回环。
+- 真实串口异常断开后自动退避重连，保留窗口内日志和计数；不会自动重放中断的写入或插件操作。
+- 串口会话按端口共享：串口页与多个插件可以同时观察同一端口，同参数复用同一会话和事务调度，不同端口并行运行。
 
-仓库只包含主体框架和公共示例插件，不内置具体产品的工具插件。工具插件可作为私有组件在独立仓库开发、构建、签名，再通过`.rcom-plugin` 离线包安装；主体只验证协议、权限和调度边界，不包含私有业务协议、厂商工具、算法或密钥。详见[串口插件协议与验收](docs/architecture/05-serial-plugins.md)。
+### 高亮
 
-**XMODEM 长事务样例。** 运行 根目录 `./package.ps1` 生成 `target/release/packages/xmodem.rcom-plugin`，通过「插件 → 安装签名包」安装并启用后打开 **XMODEM** 页签。样例使用 128 字节 SOH 块 XMODEM-CRC，支持发送本地文件和接收为不覆盖的 `.bin` 新文件，包含进度、重试、取消与断开回收。模拟回环不会伪造对端，需要真实串口对端支持标准 XMODEM-CRC；不支持 1K STX、校验和回退、YMODEM 与断点续传，末尾 `0x1A` 按填充裁剪。详见 [XMODEM 说明](examples/xmodem/README.md)。
+- 内置 ANSI 转义颜色、常见日志级别和日志头识别，例如 `W (1300) mqtt: timeout` 中的级别、序号和模块会分别着色。
+- 支持自定义文本/正则规则，可限定 RX/TX、大小写、命中部分或整行，并分别设置前景、背景和粗体，最多 32 条规则。
+- 支持保存最多 16 套命名高亮方案，配置自动保存到个人目录，切换后立即重新分析现有日志。
 
-**离线签名插件包。** 根目录运行 [package.ps1](package.ps1) 一次生成 Release 主程序、签名工具、三个公共示例插件目录和 `target/release/packages/*.rcom-plugin`。在「插件」页点击「安装签名包」选择 `.rcom-plugin`，先核对名称、版本、`windows-x86_64` 平台、发布者公钥指纹、权限和命令变更，确认后安装或升级。升级保留旧版本，插件卡片出现「回滚至 v…」；新安装默认禁用，升级保留已启用状态。默认开发发布者公钥内置于程序，匹配私钥只保存在构建产物 `target/release/signing/dev-ed25519.pk8`，不在源码中；私有发布构建用编译期环境变量 `RUSTCOM_PUBLISHER_KEY` 替换公钥。在线市场未实现。详见[串口插件协议与验收](docs/architecture/05-serial-plugins.md)。
+### 搜索
 
-从根目录运行 [打包脚本](package.ps1)，在「插件 → 安装签名包」选择 `target/release/packages/crc16.rcom-plugin`，信任并启用后输入 `01 03 00 00 00 0A`，点击「计算 CRC-16」，应得到发送顺序 `C5 CD`。详见[插件接入与测试](docs/architecture/04-plugins.md)。
+- 在右侧「搜索」面板按普通文本或正则搜索，可选择区分大小写、全部/RX/TX 方向。
+- 结果支持上一个/下一个循环定位，可开启「只看命中行」过滤文本视图，HEX、书签和导出仍保留完整原始记录。
+- 搜索使用增量解析后的跨读取文本，半帧、粘包和跨数据块字符都能参与匹配。
 
-## 运行
+### 日志缩略图
 
-在 Windows x64 上安装 rustup、Visual Studio C++ 构建工具和 Windows SDK。项目指定 Rust 1.100.0，GPUI 0.3 使用了该版本支持的标准库接口。
+- 当前视图超过 32 行后，日志区右侧自动显示整段日志的时间轴缩略图，比滚动条更直观。
+- 绿色/蓝色短线分别表示 RX/TX，橙色标记搜索命中，半透明区域显示当前视窗。
+- 点击或拖动缩略图可快速跳转并退出跟随；点击「跟随」回到最新日志。高亮、筛选和搜索变化时自动更新，单纯滚动只重绘可视区域。
+
+### 自保存与回放
+
+- 工具栏「记录」一键开关自保存，连接期间自动把 RX 和 TX 合并保存为 `%LOCALAPPDATA%\RustCOM\history\yy-mm-dd-hhmmss.log`（JSON Lines 原始字节）。
+- 「历史」列表按最近写入时间展示会话，支持只读回放、共享串口同步、搜索、高亮和书签。
+- 支持导出 TXT、CSV 和 Markdown；CSV 保留相对微秒和原始 HEX。暂停显示和清屏不会中断记录。
+
+### 原生日志工作台
+
+- 日志支持相对计时或本机墙钟时间（精确到毫秒）、空闲时间自动分段、逐行展开原始 HEX、复制文本/HEX。
+- 右侧工作区集中提供通知、搜索、高亮、书签、扩展和运行状态；可调整宽度或隐藏。
+- 书签可备注、复制原始 HEX、删除或定位到原始事件；运行面板只读显示人工待发队列、插件等待票据、当前事务和全部共享端口。
+- 个人设置、高亮方案、日志和插件登记保存在 `%LOCALAPPDATA%\RustCOM`，与程序安装位置无关。
+
+## 软件截图
+
+截图使用模拟回环和合成日志数据，只用于展示界面功能。
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/main.png" alt="RustCOM 串口终端主界面">
+      <br><sub><b>主界面</b>：模拟回环收发、日志高亮、自保存进行中与右侧缩略图</sub>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/search.png" alt="RustCOM 搜索面板与命中定位">
+      <br><sub><b>搜索与命中定位</b>：跨读取文本搜索，命中计数、跳转列表与日志橙色高亮</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" width="100%" valign="top">
+      <img src="docs/screenshots/highlight.png" alt="RustCOM 高亮配置面板">
+      <br><sub><b>高亮配置</b>：ANSI、日志级别与日志头内置高亮、自定义规则和高亮方案</sub>
+    </td>
+  </tr>
+</table>
+
+## 下载与运行
+
+从 [GitHub Releases](https://github.com/huexpub/RustCOM/releases) 下载最新的 `rustcom.exe`，或从源码运行：
+
+环境要求：Windows x64、Rust 工具链（版本见 [`rust-toolchain.toml`](rust-toolchain.toml)）、Visual Studio C++ 构建工具和 Windows SDK。
 
 ```powershell
 cargo run --locked
 ```
 
-默认选中模拟回环。点击左栏的“连接串口”，选择 HEX，输入 `41 54 00 FF` 并发送。日志应出现 TX 与 RX，各 4 字节。切到文本模式发送中文可以检查 UTF-8。模拟设备只回传字节，不会解析 AT 指令。
+启动后默认选中模拟回环。点击「连接串口」，在文本或 HEX 模式发送数据，例如 HEX `41 54 00 FF`，日志应出现 4 字节 TX 与 RX。模拟回环只回显字节，不解析设备协议。连接真实设备前先断开模拟回环，在左侧选择 COM 口并确认参数；使用 USB 转 TTL 时请确认电平兼容并共地。
 
-实际使用时先断开模拟回环，在左侧刷新并选择目标 COM 口，直接在同一侧栏调整波特率、数据位、校验位、停止位和流控后连接。使用 USB 转 TTL 时请确认电平兼容并共地，部分转换器在开关端口时会影响 DTR/RTS。程序不会自动探测设备协议或主动发送测试命令。
-
-## 构建与发布
+发布构建：
 
 ```powershell
-# 调试构建：编译快，不带优化，体积约 57.5 MB
-cargo build --locked
-
-# 发布构建：尺寸优化、LTO、移除符号
 cargo build --release --locked -p rustcom
 ```
 
-运行 `./package.ps1` 可统一生成全部产物：`target/release/rustcom.exe`、`target/release/plugin-pack.exe`、`target/release/plugins/{crc16,xmodem,python-echo}` 和 `target/release/packages/{crc16,xmodem,python-echo}.rcom-plugin`。各示例脚本也可单独打包到 `target/release/plugins`，所有构建产物统一位于 `target/release`。EXE 图标与文件版本信息由 [构建脚本](apps/desktop/build.rs) 通过 `embed-resource` 从 [Windows 资源](apps/desktop/rustcom.rc)、[应用图标](apps/desktop/assets/rustcom.ico) 嵌入，顶栏使用同一设计的 [PNG 图标](crates/ui/assets/rustcom.png)。首次发布构建需要数分钟完成依赖优化和 LTO 链接，后续增量构建会更快。调试配置保留快速编译，不建议直接分发 `target/debug/rustcom.exe`。
+主程序启动时可检查 GitHub 最新 Release，只下载并校验单个 `rustcom.exe`，由用户确认后替换重启并保留旧版本备份。插件通过清单中的 `update_url` 检查签名更新清单，只提示新版，不会自动安装。见[更新说明](docs/updates.md)。
 
-分发时只提供主程序和按需选用的签名包。示例目录供构建和测试使用，请勿分发签名私钥。程序可以移动，个人设置、历史和已安装插件固定保存在 `%LOCALAPPDATA%\RustCOM`。详见[个人数据与升级](docs/architecture/04-plugins.md#个人数据与升级)。
+## 插件开发
 
-公开仓库的自动发布由 Gitea 同步工作流与 GitHub Actions 接力完成。推送到 Gitea 默认分支后，工作流剔除私有路径及其历史并同步公开源码到 GitHub，再由 GitHub Actions 测试、构建 Windows x64 Release，并按稳定版本签名为 `rustcom.exe` 与 `latest.json` 发布到 GitHub Releases。手动试跑、密钥、变量与版本升级步骤见[公共仓库同步与 GitHub 自动发布](docs/architecture/08-release.md)。
+插件由一个独立可执行文件与 `plugin.json` 清单组成，宿主按需启动进程，通过标准输入输出的 JSON Lines 协议通信。支持离线命令、串口读写事务、只读观察、流式读取、进度面板、原生表格与行内标注、串口页扩展和基于 RX/USB 特征的被动设备关联。
 
-## 界面与配置
-
-- **参数面板** 默认展开，连接成功后自动收起。点击终端工具栏的“展开参数”或“收起参数”即可切换，也可以再次点击当前的“串口”导航。收起后可在工具栏直接连接或断开。手动展开会保持到下次连接成功。断开或连接异常时，自动收起的面板会恢复展开，手动收起的面板保持收起。
-
-- **发送栏**：底部按“编码 / 控制线 / 行尾”分组，减少控件拥挤并区分三种不同的设置。
-  - **编码**：UTF-8 或 HEX；HEX 模式要求成对的十六进制数字。
-  - **控制线**：连接后显示并切换 DTR、RTS 的逻辑状态（高表示置位，即调用 `SETDTR`/`SETRTS`；低表示释放，对应 `CLRDTR`/`CLRRTS`）。串口标准控制线是 DTR 和 RTS，并不存在独立的 RST 输出；常见设备自动下载电路可将 RTS 接到板载复位、将 DTR 接到启动模式引脚，因此可以手动组合两路状态；实际逻辑由板载接线和电路决定。开启 RTS/CTS 硬件流控时 RTS 由驱动自动管理，按钮会显示“RTS 自动”并禁用，需改用无流控或软件流控。未连接时显示 `—` 且不可切换；断开后控制线状态复位为低。模拟回环只维护虚拟状态，不会影响真实硬件。
-  - **行尾**：无、LF、CR、CRLF。
-- **串口页**：左侧集中端口选择、连接按钮与常用串口参数（波特率、数据位、校验位、停止位、流控）。断开时可调整；连接期间锁定并给出提示。串口参数是串口应用自身的端口级设定，不属于全局设置；某个端口手动调整后会自动保存该端口配置，重启后仍可用，未配置过的端口使用内置默认 115200 8N1、无流控。
-- **插件端口与多串口**：每个串口插件页签的连接卡片可选择「跟随串口页」或任意已枚举/当前打开的端口（含模拟回环）。固定到其他端口时需点击「打开所选端口」才会打开；若该端口已被串口页或其他插件打开，会自动共享同一会话与事务调度。同端口参数不一致会被拒绝并提示使用相同参数。串口页断开只释放终端租约并取消终端待发队列；只要插件仍持有该端口就会保持打开。串口列表会显示占用情况，串口页右栏的扩展快捷操作仅显示与当前串口页端口匹配的插件。插件页端口选择仅在本次运行内保留，重启不持久化。
-- **端口列表**：Windows 下枚举端口时同时读取设备友好名称、厂商、类型、硬件/实例 ID 和 USB VID/PID。列表显示 `COMxx` 与设备名称，例如 `USB-SERIAL CH340K`、`USB-Enhanced-SERIAL CH343`、`蓝牙链接上的标准串行`。
-- **全局设置 → 串口设置** 包含以下三项。
-  - **串口过滤**：按设备名称、厂商、总线类型、端口名、实例 ID 和 USB VID/PID 做正则匹配（不区分大小写）。有“包含正则”和“排除正则”两个可选字段，包含须命中且排除不得命中。默认排除蓝牙虚拟串口 `蓝牙|Bluetooth|BTHENUM`；可点击“包含 WCH”或“清空过滤”，也可自行输入 `WCH|CH34[03]`、`VID_1A86` 等。规则无效时会显示错误并暂停输出；过滤只影响串口页列表，不改变当前选中或已连接端口。
-  - **接收显示**：接收空闲时间分段阈值（默认 50 ms）；日志时间格式可选「相对计时 999999.999」（从采集起点显示秒.毫秒，超过 999999.999 后自动增加位数）或「日期时间 26/12/19 19:30:41.111」（本机时区 `YY/MM/DD HH:MM:SS.mmm`，按 21 字符自动适配列宽）。切换即时重绘，不清屏。
-  - **历史** 控制新连接是否默认记录，初始关闭。串口页 HEX 右侧的「记录」按钮可在连接前预选，也可在连接中随时切换。黑底白字表示关闭，红色表示开启。手动断开后恢复全局默认。
-- **全局设置 → 外观** 提供暗黑、白色和自动三种模式。默认暗黑，自动模式跟随系统。
-- **个人设置** 自动保存在 `%LOCALAPPDATA%\RustCOM\preferences.json`，包括最近端口、各端口参数、过滤规则、空闲分段、时间显示、文本或 HEX、发送编码和行尾、记录默认值及外观。启动时不会自动连接、发送或恢复控制线。
-
-## 更新中心
-
-在「全局设置 → 更新中心」配置主程序 HTTPS 清单，或选择本地签名 JSON。默认启动时检查主程序和已启用插件，未配置主程序地址时仍可独立检查插件。下载后校验主程序，用户确认才会替换并重启。插件通过 `update_url` 声明清单地址，只提示新版，安装仍需确认签名包。根打包脚本默认生成离线主程序清单 `target/release/latest.json`。详见[发布、验证与回退](docs/architecture/07-updates.md)。
-
-## 串口记录与回放
-
-开启记录后，RustCOM 在连接期间自动写入 `%LOCALAPPDATA%\RustCOM\history\yy-mm-dd-hhmmss.log`。文件名使用本地时间，同秒重开会追加 `-1` 等后缀。中途开启只保存后续收发，包含同一端口上的插件通信。暂停显示和清屏不影响记录。文件采用 RustCOM JSON Lines 格式，包含原始字节，未加密且不会自动清理，请注意敏感数据和磁盘空间。
-
-「历史」按最近写入时间列出会话，显示文件名、端口、大小和查看状态。点「打开目录」进入日志文件夹。RX 和 TX 按时间保存在同一份记录中，未开启记录时不保留独立的发送历史。点击日志在串口页只读回放，支持文本、HEX、缩略图、搜索、高亮和书签。每页最多 8192 个事件，搜索作用于当前页。回放期间实时连接和已开启的记录继续运行，底部统计仍对应实时串口。点「返回实时」恢复实时缓存。
-
-## 数据约定
-
-- **时间优先分段**：文本模式把间隔小于空闲时间的连续 RX 读取合并为一条记录，间隔达到阈值后下一次读取另起一条。默认 50 ms，可在“设置 → 串口设置 → 接收显示”选关闭或 10–1000 ms。关闭后按每次读取分块，TX 每次发送单独成条，方向变化也会分段。调整会立刻按原始缓存重算记录，不影响串口读取、发送结尾、HEX 和 CSV。
-- **块内换行**：CR、LF、CRLF 以及 `CR CR LF`（日志常见的 `0D 0D 0A`）只用于记录内部的文本换行，不会额外创建空的 RX 记录。重复 CR 合并为一个视觉换行，独立 LF 仍保留空行。最后一条记录尚未收到新数据也不依赖定时器重建，来新数据时才判断是否超过空闲阈值。
-- 默认显示会话打开以来的相对计时（`秒.毫秒`，六位秒数零填充，如 `000045.999`），可在全局设置切换为本机时区的 `YY/MM/DD HH:MM:SS.mmm`。记录采首字节的读取时间，文本块保留首条读取的捕获时间；空闲判断使用主机读取时间，无法还原单次读取内部字节间的停顿。时间列宽按当前格式的最大字符数计算，超长计时自动扩展；`RX/TX` 与展开 `+`/`−` 列使用紧凑间距。同一方向的 UTF-8 字符可跨读取和显示块解码，跨块字符显示在收到最后一个字节的记录中。HEX 按原始读取块展示。
-- 点击日志行，在该行下方展开原始 HEX。多行可同时展开，再次点击原行或点“收起”只关闭这一行。文本模式可分别复制显示文本和包含原始换行符的 HEX。HEX 模式按原始读取块展开。两个视图分别记住展开状态，清屏或手动新建连接时清除。持续接收时可关闭“跟随”固定阅读位置。
-- 每条记录显示时间、方向、块内内容行和原始总字节数。每条记录上限为 16 KiB 或 256 次读取，超限会另起记录。前 128 行可逐行展开，其余行可点击末尾提示合并查看 HEX。文本与 HEX 各保留最近 8192 个显示项。
-- 单次最多发送 4096 字节，含附加的行尾。TX 表示主机写入完成，设备是否执行需要看实际回复。
-- 暂停显示时后台继续接收。清屏会丢弃当前显示和未显示的积压事件，保留累计计数。手动新建连接会重置日志和计数。
-- **右侧工作区** 点击“通知”或串口页的“搜索”“高亮”“书签”或已启用的“扩展”展开，再点一次收起。拖动左边缘调整宽度。宽窗口并排显示，空间不足时覆盖在右侧。标题栏可隐藏整个右栏，切换页面会记住各页的选择。
-- **通知** 复制、导出等反馈约 3 秒后消失。通知中心保留最近 100 条连接和插件配置事件，时间相对应用启动。自动重连会合并多次尝试，恢复或取消后可查看中断时长。
-- **书签** 展开文本行或 HEX 记录，点“加书签”。右栏可备注、复制原始 HEX、删除或定位到起始事件。定位会关闭跟随。清屏、缓存淘汰或手动新建连接后，失效的定位按钮不影响查看快照。当前运行内保留最近 128 条，每条最多 16 KiB。
-- **高亮** 串口右栏可分别开关 ANSI、日志级别和常见日志头识别，默认全部开启。比如 `W (1300) mqtt: timeout` 中的级别、时间和模块会分别着色。关闭 ANSI 后，转义符显示为 `␛`。高亮只作用于文本，复制文本使用当前显示内容，HEX、书签和 CSV 保留原始字节。
-- **自定义规则** 点击“+ 新增”，例如输入 `timeout`，选择 RX、忽略大小写、整行和红色背景，保存后会重新分析已有日志。支持普通文本和正则表达式，最多 32 条，每条模式最多 512 字节。列表靠后的规则优先覆盖同一颜色属性。设置保存在 `%LOCALAPPDATA%\RustCOM\highlight.json`。
-- **搜索** 输入文本后按 Enter 或点“查找”，可选正则、区分大小写、RX 或 TX。点击预览或“上一个”“下一个”定位，勾选“只看命中行”过滤文本。点“清除”取消搜索。过滤不影响 HEX、书签或 CSV 导出。
-- **高亮方案** 在“高亮”中给当前配置命名并保存，最多保留 16 套。可切换、更新、删除方案或恢复默认设置。
-- **自动发现串口** 应用在后台约每秒枚举一次端口，串口页和各插件页同步更新。插拔独立设备不会打开新端口或重置其他会话。固定选择的设备拔出后显示「未检测到」。
-- **串口扩展** 插件可在清单中显式声明 `serial_extensions` v1。打开“扩展”只展示匹配当前串口页端口的插件面板；展开面板或切换页面不会发送指令，首次查询或控制动作需用户点击允许并二次确认。查询与控制共用同端口 FIFO 队列；断线或重连后撤销旧授权。业务专用命令与写入操作留在插件自有页签。
-- **异常断开自动重连** 真实串口连接成功后，拔插或读写出错会启动后台重试。按 0.5、1、2、4 秒间隔重试，之后每 4 秒一次。可在标题栏、通知中心或串口页点“取消重连”。首次打开失败、手动断开和模拟回环不会触发重试。
-- 自动重连沿用原 COM 号和串口参数，保留窗口内的收发记录、累计计数、输入、暂停和跟随状态。若系统分配了新 COM 号，请先导出日志，再取消重连并手动选端口。断线期间设备发出的数据无法补收。中断的发送和插件操作不会重放，涉及擦写时请先确认设备状态。
-- 点「导出 ▾」选择 TXT、CSV 或 Markdown，再选择保存位置。实时模式导出当前缓存，历史模式导出整份日志，均不受搜索筛选影响。TXT 和 Markdown 沿用当前时间格式和文本或 HEX 模式。CSV 包含序号、相对微秒、方向、长度和原始 HEX。
-
-## 验证
-
-```powershell
-$env:RUSTCOM_TEST_CRC_DIR = (Resolve-Path target/release/plugins/crc16).Path
-$env:RUSTCOM_TEST_PYTHON_DIR = (Resolve-Path target/release/plugins/python-echo).Path
-$env:RUSTCOM_TEST_OFFICIAL_PACKAGES = (Resolve-Path target/release/packages).Path
-cargo test --offline --locked --workspace -- --quiet
-python -B -m unittest discover -s examples/python -p "test_*.py"
-cargo test --offline --locked -p rustcom-ui native_smoke -- --ignored --nocapture
+```json
+{
+  "schema": 1,
+  "id": "com.example.hello",
+  "name": "Hello 工具",
+  "tab": "Hello",
+  "version": "0.1.0",
+  "api_min": 1,
+  "api_max": 1,
+  "entry": "hello.exe",
+  "capabilities": ["command"],
+  "commands": [{ "id": "hello", "title": "打招呼" }]
+}
 ```
 
-Python 命令使用标准库运行 SDK 与通用串口适配的 14 项单元测试；工作区测试在设置上述环境变量后覆盖公共示例插件与三个官方签名离线包。原生窗口测试需要交互式 Windows 桌面，会短暂打开实际 GPUI 窗口，覆盖基础串口、插件管理页、CRC 示例、搜索/高亮/高亮方案、离线包签名预览/安装/升级回滚、多端口模拟共享及框架自带的通用扩展夹具。设置 `RUSTCOM_TEST_PACKAGE_V1/V2` 可附加一对测试签名包。XMODEM 协议与进程由模拟对端和伪宿主测试验证；真实 USB 串口的电平时序、拔插、长时间满速收发及硬件流控需在目标设备上另行验证。
+- **Rust 插件**：[`rustcom-plugin-sdk`](crates/plugin-sdk/README.md) 封装 API v6 握手、绑定、串口读写、流式读取、事务配置、面板和错误处理，不依赖宿主或界面。
+- **Python 插件**：[`examples/python`](examples/python/README.md) 提供标准库协议客户端、pySerial 兼容适配器 `RustComSerial` 和 PyInstaller 打包脚本。宿主不内嵌 Python 运行时。
+- **签名与安装**：`.rcom-plugin` 是未压缩单文件签名包，宿主验证 Ed25519 签名、平台、清单、长度和 SHA-256；安装时展示发布者公钥指纹、权限和命令变更，新插件默认禁用，升级保留回滚点。
+- **安全提示**：插件进程拥有当前用户权限，宿主能力检查不等同于系统沙箱，只安装你信任的插件。私钥保存在仓库外，不能提交到源码或公开仓库。
+
+完整的清单字段、能力表、Rust/Python 调用示例、UI 声明、串口扩展、打包签名和升级流程见[插件开发指南](docs/plugin-guide.md)，线协议见[协议参考](docs/protocol.md)。
+
+### 公共示例
+
+| 示例 | 说明 |
+|---|---|
+| [`crc16`](examples/crc16/plugin.json) | 最小 Rust 离线命令插件，API v1 |
+| [`xmodem`](examples/xmodem/README.md) | Rust SDK 长事务示例，API v5，XMODEM-CRC 文件收发、流式读取和进度面板 |
+| [`python-echo`](examples/python/README.md) | Python 标准库客户端示例、pySerial 兼容适配器和 PyInstaller 单文件打包 |
+
+### 打包签名
+
+生成自己的发布密钥、用对应公钥构建宿主并打包公共示例：
+
+```powershell
+cargo build --release --locked -p rustcom-plugin-host --bin plugin-pack
+$tool = '.\target\release\plugin-pack.exe'
+$public = & $tool keygen D:\keys\plugins.pk8
+$env:RUSTCOM_PUBLISHER_KEY = $public
+.\package.ps1 -SigningKey D:\keys\plugins.pk8
+```
+
+产物位于 `target/release`：主程序 `rustcom.exe`、打包工具 `plugin-pack.exe`、示例目录 `plugins/{crc16,xmodem,python-echo}` 和签名包 `packages/*.rcom-plugin`。在应用「插件 → 安装签名包」中预览确认并启用。宿主只信任编译时内嵌的发布公钥（默认开发公钥，或 `RUSTCOM_PUBLISHER_KEY` 指定的公钥）；详细命令见[插件开发指南](docs/plugin-guide.md#7-打包签名与安装)。
+
+## 项目结构
+
+```text
+apps/desktop/           Windows 桌面入口、图标和版本资源
+crates/core/            串口会话、共享端口 Hub、FIFO 调度与日志缓冲
+crates/ui/              GPUI 界面、日志/高亮/搜索/历史与插件工具页
+crates/analysis/        ANSI/UTF-8 解码、高亮、检索和被动设备匹配
+crates/plugin-api/      插件清单、线协议类型与串口扩展描述
+crates/plugin-host/     插件进程宿主、串口绑定、签名包与更新检查
+crates/plugin-ui/       有界原生面板和行内标注
+crates/plugin-sdk/      Rust 插件同步客户端
+examples/               公共示例插件（crc16、xmodem、python）
+docs/                   用户文档、插件开发指南与界面截图
+```
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [文档目录](docs/README.md) | 全部公开文档与示例入口 |
+| [编写插件](docs/plugin-guide.md) | 清单、SDK、接口、UI、扩展、打包签名与安装 |
+| [协议参考](docs/protocol.md) | JSON Lines 消息、API v1–v6、串口事务、面板与扩展约束 |
+| [功能与使用](docs/features.md) | 串口终端、日志、缩略图、搜索、高亮、历史与设置 |
+| [更新说明](docs/updates.md) | 主程序 GitHub Release 更新与插件签名清单 |
+| [贡献指南](CONTRIBUTING.md) | 问题反馈、插件贡献和本地检查命令 |
+
+## 参与贡献
+
+欢迎提交问题反馈、文档改进、框架优化和公共示例插件。提交前请阅读[贡献指南](CONTRIBUTING.md)，并确保不提交私有插件、签名私钥或包含敏感设备信息的日志。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源。
