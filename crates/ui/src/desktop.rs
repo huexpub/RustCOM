@@ -221,6 +221,7 @@ impl Desktop {
         }
         self.minimap.rebuild(self.blocks.blocks());
         self.block_scroll.reset(self.blocks.blocks().len());
+        self.hex_scroll.reset(self.blocks.blocks().len());
     }
     pub(super) fn ingest_block(&mut self, event: &Event) {
         let old_len = self.blocks.blocks().len();
@@ -230,40 +231,53 @@ impl Desktop {
             PushResult::Joined => {
                 let len = self.blocks.blocks().len();
                 self.block_scroll.remeasure_items(len - 1..len);
+                self.hex_scroll.remeasure_items(len - 1..len);
             }
             PushResult::Appended => {
                 self.block_scroll.splice(old_len..old_len, 1);
+                self.hex_scroll.splice(old_len..old_len, 1);
             }
             PushResult::Evicted => {
                 self.block_scroll.splice(0..1, 0);
                 self.block_scroll.splice(old_len - 1..old_len - 1, 1);
-                self.text_rows.discard_before(self.blocks.blocks()[0].seq);
+                self.hex_scroll.splice(0..1, 0);
+                self.hex_scroll.splice(old_len - 1..old_len - 1, 1);
+                let first = self.blocks.blocks()[0].seq;
+                self.text_rows.discard_before(first);
+                self.hex_rows.discard_before(first);
             }
             PushResult::Unchanged => {}
         }
     }
+    /// Find the display block that starts at or contains the raw event `seq`.
+    pub(super) fn find_block_index(&self, seq: u64) -> Option<usize> {
+        let blocks = self.blocks.blocks();
+        match blocks.binary_search_by_key(&seq, |b| b.seq) {
+            Ok(index) => Some(index),
+            Err(insert) => insert
+                .checked_sub(1)
+                .and_then(|index| blocks.get(index))
+                .filter(|block| block.contains_seq(seq))
+                .map(|_| insert - 1),
+        }
+    }
     pub(super) fn toggle_detail(&mut self, seq: u64, line: usize) {
         // Resolve by sequence again because live reception may have evicted earlier rows.
-        let (index, rows, scroll) = if self.binary {
-            (
-                self.events.binary_search_by_key(&seq, |e| e.seq),
-                &mut self.hex_rows,
-                &self.hex_scroll,
-            )
-        } else {
-            (
-                self.blocks.blocks().binary_search_by_key(&seq, |b| b.seq),
-                &mut self.text_rows,
-                &self.block_scroll,
-            )
+        let Some(index) = self.find_block_index(seq) else {
+            return;
         };
-        let Ok(index) = index else { return };
-        if !rows.0.insert((seq, line)) {
-            rows.0.remove(&(seq, line));
+        let key_seq = self.blocks.blocks()[index].seq;
+        let (rows, scroll) = if self.binary {
+            (&mut self.hex_rows, &self.hex_scroll)
+        } else {
+            (&mut self.text_rows, &self.block_scroll)
+        };
+        if !rows.0.insert((key_seq, line)) {
+            rows.0.remove(&(key_seq, line));
         }
         scroll.remeasure_items(index..index + 1);
         if !self.binary
-            && let Ok(i) = self.find.rows.binary_search(&(seq, line))
+            && let Ok(i) = self.find.rows.binary_search(&(key_seq, line))
         {
             self.find.scroll.remeasure_items(i..i + 1);
         }
@@ -318,6 +332,8 @@ impl Desktop {
             };
             changed |= self.device.observe_usb(usb);
         }
+        let detected = self.device.take_newly_detected();
+        changed |= self.activate_detected_extensions(&detected);
         if changed {
             cx.notify();
         }
@@ -419,10 +435,15 @@ impl Desktop {
                 if b.skipped > 0 {
                     self.device.window_gap();
                 }
+                let mut detected = Vec::new();
                 for event in &b.events {
                     if event.dir == Direction::Rx && self.device.observe_rx(&event.bytes, true) {
                         device_changed = true;
+                        detected.extend(self.device.take_newly_detected());
                     }
+                }
+                if self.activate_detected_extensions(&detected) {
+                    device_changed = true;
                 }
                 if let Some(removed) = self.archive.buffer_live(&b.events) {
                     self.skipped += removed as u64;
@@ -432,20 +453,14 @@ impl Desktop {
                             self.ingest_block(event);
                         }
                     }
-                    let old = self.events.len();
                     self.events.extend(b.events);
                     let removed = self.events.len().saturating_sub(uart::LIMIT);
                     self.events.drain(..removed);
                     self.skipped += removed as u64;
-                    let kept = old.saturating_sub(removed);
-                    if kept < old {
-                        self.hex_scroll.splice(0..old - kept, 0);
-                        self.hex_rows.discard_before(self.events[0].seq);
-                    }
-                    self.hex_scroll.splice(kept..kept, self.events.len() - kept);
                     if b.skipped > 0 {
                         self.rebuild_blocks();
                         self.text_rows.0.clear();
+                        self.hex_rows.0.clear();
                     }
                     if self.follow {
                         if self.binary {

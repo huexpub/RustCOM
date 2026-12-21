@@ -1,14 +1,16 @@
 use super::*;
 use rustcom_plugin_host::{
-    Command, Field, FieldKind, Host, PackagePreview, PermissionChanges, Plugin,
+    Command, Field, FieldKind, Host, PackagePreview, PermissionChanges, Plugin, UiDocument,
 };
 use std::collections::BTreeMap;
 
 mod extensions;
+mod embedded;
 mod live;
 mod ports;
 #[cfg(test)]
 mod smoke;
+mod schema;
 mod view;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -207,6 +209,8 @@ fn describe_capability(capability: &str) -> String {
         "serial.flash" => "擦写 Flash（长操作）".into(),
         "serial.stream" => "串口流式读写（长事务）".into(),
         "serial.configure" => "临时调整波特率、清空接收缓冲区".into(),
+        "ui.runtime" => "运行时 UI 更新".into(),
+        "ui.embedded" => "插件自有窗口 UI".into(),
         other => other.to_string(),
     }
 }
@@ -338,6 +342,16 @@ pub(super) struct PluginPage {
     pub(crate) fields: BTreeMap<FieldKey, FieldState>,
     pub(crate) pending_confirm: Option<PendingConfirm>,
     pub(crate) pending_package: PackagePrompt,
+    pub(crate) ui_tabs: BTreeMap<String, String>,
+    pub(crate) ui_widgets: BTreeMap<String, String>,
+    pub(crate) ui_runtime: BTreeMap<(String, String), UiDocument>,
+    pub(crate) ui_runtime_error: Option<String>,
+    pub(crate) embedded_handles: BTreeMap<String, isize>,
+    pub(crate) embedded_windows: BTreeMap<String, embedded::EmbeddedWindow>,
+    pub(crate) embedded_rects: BTreeMap<String, (i32, i32, i32, i32)>,
+    pub(crate) embedded_visible: BTreeMap<String, bool>,
+    /// Last host capability state pushed to each embedded plugin UI.
+    pub(crate) embedded_states: BTreeMap<String, rustcom_plugin_host::UiHostState>,
 }
 
 impl PluginPage {
@@ -358,7 +372,57 @@ impl PluginPage {
             fields: BTreeMap::new(),
             pending_confirm: None,
             pending_package: PackagePrompt::default(),
+            ui_tabs: BTreeMap::new(),
+            ui_widgets: BTreeMap::new(),
+            ui_runtime: BTreeMap::new(),
+            ui_runtime_error: None,
+            embedded_handles: BTreeMap::new(),
+            embedded_windows: BTreeMap::new(),
+            embedded_rects: BTreeMap::new(),
+            embedded_visible: BTreeMap::new(),
+            embedded_states: BTreeMap::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_extension(&self) -> Option<&str> {
+        self.extensions.active.as_deref()
+    }
+
+    pub(crate) fn ui_tab_index(
+        &self,
+        plugin: &str,
+        tabs: &[rustcom_plugin_host::UiTabContribution],
+    ) -> usize {        let Some(selected) = self.ui_tabs.get(plugin) else {
+            return 0;
+        };
+        tabs.iter()
+            .position(|tab| tab.id == *selected)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set_ui_tab(&mut self, plugin: &str, id: &str) {
+        self.ui_tabs.insert(plugin.to_owned(), id.to_owned());
+    }
+
+    pub(crate) fn ui_widget(&self, key: &str, fallback: &str) -> String {
+        self.ui_widgets
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_owned())
+    }
+
+    pub(crate) fn set_ui_widget(&mut self, key: String, value: String) {
+        self.ui_widgets.insert(key, value);
+    }
+
+    pub(crate) fn runtime_schema(
+        &self,
+        plugin: &str,
+        registration: &str,
+    ) -> Option<&UiDocument> {
+        self.ui_runtime
+            .get(&(plugin.to_owned(), registration.to_owned()))
     }
 
     pub(super) fn poll(&mut self) -> bool {
@@ -481,6 +545,16 @@ impl Desktop {
             self.plugins.pending_confirm = None;
         }
         self.plugins.clear_plugin_output(&id);
+        self.plugins.ui_tabs.remove(&id);
+        self.plugins.ui_runtime.retain(|(plugin, _), _| plugin != &id);
+        self.plugins
+            .ui_widgets
+            .retain(|key, _| key.split('/').next() != Some(id.as_str()));
+        self.plugins.embedded_handles.remove(&id);
+        self.plugins.embedded_windows.remove(&id);
+        self.plugins.embedded_rects.remove(&id);
+        self.plugins.embedded_visible.remove(&id);
+        self.plugins.embedded_states.remove(&id);
         self.page = Page::Plugins;
         true
     }
@@ -546,6 +620,27 @@ impl Desktop {
                             page.outputs.remove(id);
                         }
                         page.entries = entries;
+                        let now_active: std::collections::BTreeSet<String> = page
+                            .entries
+                            .iter()
+                            .filter(|plugin| plugin.enabled)
+                            .map(|plugin| plugin.id.clone())
+                            .collect();
+                        page.ui_tabs.retain(|id, _| now_active.contains(id));
+                        page.ui_runtime.retain(|(id, _), _| {
+                            now_active.contains(id) && !changed.contains(id)
+                        });
+                        page.ui_widgets.retain(|key, _| {
+                            key.split('/')
+                                .next()
+                                .is_some_and(|id| now_active.contains(id))
+                        });
+                        page.embedded_handles.retain(|id, _| now_active.contains(id));
+                        page.embedded_windows.retain(|id, _| now_active.contains(id));
+                        page.embedded_rects.retain(|id, _| now_active.contains(id));
+                        page.embedded_visible.retain(|id, _| now_active.contains(id));
+                        page.embedded_states.retain(|id, _| now_active.contains(id));
+                        page.ui_runtime_error = None;
                         let active: std::collections::BTreeSet<String> = page
                             .entries
                             .iter()
@@ -666,6 +761,25 @@ impl Desktop {
                             }
                         }
                         page.entries = entries;
+                        let now_active: std::collections::BTreeSet<String> = page
+                            .entries
+                            .iter()
+                            .filter(|plugin| plugin.enabled)
+                            .map(|plugin| plugin.id.clone())
+                            .collect();
+                        page.ui_tabs.retain(|id, _| now_active.contains(id));
+                        page.ui_runtime.retain(|(id, _), _| now_active.contains(id));
+                        page.ui_widgets.retain(|key, _| {
+                            key.split('/')
+                                .next()
+                                .is_some_and(|id| now_active.contains(id))
+                        });
+                        page.embedded_handles.retain(|id, _| now_active.contains(id));
+                        page.embedded_windows.retain(|id, _| now_active.contains(id));
+                        page.embedded_rects.retain(|id, _| now_active.contains(id));
+                        page.embedded_visible.retain(|id, _| now_active.contains(id));
+                        page.embedded_states.retain(|id, _| now_active.contains(id));
+                        page.ui_runtime_error = None;
                         match preview {
                             Ok(preview) => {
                                 page.error = None;
@@ -839,7 +953,6 @@ impl Desktop {
             return;
         }
         let prepared = self.prepare_plugin_request(id, command, cx);
-        self.plugins.extensions.pending = None;
         self.apply_prepared_request(prepared);
     }
 
@@ -861,7 +974,6 @@ impl Desktop {
             return;
         }
         let prepared = self.prepare_plugin_request(id, command, cx);
-        self.plugins.extensions.pending = None;
         self.apply_prepared_request(prepared);
     }
 
@@ -878,7 +990,6 @@ impl Desktop {
         };
         page.error = None;
         page.pending_confirm = None;
-        page.extensions.pending = None;
         let outcome = host.invoke(id, command, input);
         match outcome {
             Ok(()) => page.clear_plugin_output(id),

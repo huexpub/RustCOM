@@ -39,19 +39,21 @@ impl Task {
 pub(super) struct Job {
     pub id: String,
     pub generation: Option<u64>,
+    pub ui_request: Option<u64>,
     stop: Option<oneshot::Sender<()>>,
     panels: mpsc::Receiver<Panel>,
     worker: JoinHandle<Result<String, String>>,
 }
 impl Job {
     pub fn start(entry: Entry, task: Task, path: &Path) -> Result<Self, String> {
-        Self::start_with_ticket(None, entry, task, path)
+        Self::start_with_ticket(None, entry, task, path, None)
     }
     pub fn start_with_ticket(
         pending: Option<(u64, bool, rustcom_core::Ticket)>,
         entry: Entry,
         mut task: Task,
         path: &Path,
+        ui_request: Option<u64>,
     ) -> Result<Self, String> {
         let generation = pending
             .as_ref()
@@ -99,6 +101,7 @@ impl Job {
         Ok(Self {
             id,
             generation,
+            ui_request,
             stop: Some(cancel),
             panels,
             worker,

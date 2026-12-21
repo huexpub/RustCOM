@@ -1,5 +1,5 @@
 //! Synchronous JSON Lines client helpers for independent RustCOM plugin
-//! executables (protocol API through v6).
+//! executables (protocol API through v7).
 //!
 //! The SDK depends only on [`rustcom_plugin_api`] (wire contract) and framing
 //! primitives. It never links the host, UI, or serial core. Transport framing
@@ -40,6 +40,8 @@ pub mod client;
 pub mod error;
 pub mod transport;
 
-pub use client::{Bind, Client, ControlLines, Invocation, MAX_EXCHANGE_BYTES, MAX_VIEWS};
+pub use client::{
+    Bind, Client, ControlLines, Invocation, MAX_EXCHANGE_BYTES, MAX_VIEWS, UiEvent, UiInit,
+};
 pub use error::Error;
 pub use transport::{LineTransport, StdioTransport, Transport, TransportError};

@@ -1,15 +1,19 @@
 //! Versioned wire types shared by the desktop host and standalone tools.
 mod serial;
 use serde::{Deserialize, Serialize};
+mod ui;
 pub use serial::*;
+pub use ui::*;
 use std::collections::HashSet;
 
 /// Protocol used by the original offline tools.
 pub const API: u32 = 1;
 /// Highest supported plugin protocol: v2 observe/exchange, v3 control lines, v4 grouped UI and
-/// long commands, v5 streaming reads, v6 transaction configuration.
-pub const SERIAL_API: u32 = 6;
+/// long commands, v5 streaming reads, v6 transaction configuration, v7 declarative UI schema.
+pub const SERIAL_API: u32 = 7;
 pub const MAX_LINE: usize = 64 * 1024;
+/// Plugin manifests can carry bounded declarative UI schemas; package metadata uses the same bound.
+pub const MAX_MANIFEST: usize = 256 * 1024;
 pub const MAX_INPUT: usize = 8192;
 /// Per-invocation safeguards for long operations. Commands declare their own total deadline.
 /// 16384 exchanges covers a 4 MiB image even when every ROM reply arrives with a SLIP delimiter.
@@ -83,6 +87,25 @@ pub struct Command {
     pub timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiPresentation {
+    #[serde(rename = "schema")]
+    Schema,
+    #[serde(rename = "embedded_window")]
+    EmbeddedWindow,
+}
+
+impl Default for UiPresentation {
+    fn default() -> Self {
+        Self::Schema
+    }
+}
+
+fn is_schema(value: &UiPresentation) -> bool {
+    matches!(value, UiPresentation::Schema)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -109,6 +132,15 @@ pub struct Manifest {
         skip_serializing_if = "Option::is_none"
     )]
     pub serial_extensions: Option<SerialExtensions>,
+    /// Selects whether RustCOM renders the plugin schema or embeds a plugin-owned native window.
+    #[serde(default, skip_serializing_if = "is_schema")]
+    pub ui_presentation: UiPresentation,
+    /// Versioned declarative UI contributions: tabs, sidebars, toolbar and floating actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contributes: Option<UiContributions>,
+    /// Single-page declarative UI schema used when `contributes` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<UiDocument>,
 }
 
 fn identifier(s: &str) -> bool {
@@ -190,6 +222,9 @@ impl Manifest {
                             && self.allows("serial.stream")
                             && self.allows("serial.control")
                     }
+                    "ui" => self.protocol() >= 7,
+                    "ui.runtime" => self.protocol() >= 7 && self.allows("ui"),
+                    "ui.embedded" => self.protocol() >= 7 && self.allows("ui"),
                     _ => false,
                 }
         }) || self.allows("command") == self.commands.is_empty()
@@ -247,6 +282,33 @@ impl Manifest {
         if !groups_valid || !commands_valid {
             return Err("命令分组、输入字段或期限无效，或 ID 重复".into());
         }
+        let embedded = matches!(self.ui_presentation, UiPresentation::EmbeddedWindow);
+        let has_ui = self.ui.is_some() || self.contributes.is_some();
+        if has_ui && !self.allows("ui") {
+            return Err("声明了 UI 清单但未申请 ui 能力".into());
+        }
+        if embedded && !self.allows("ui.embedded") {
+            return Err("嵌入式 UI 必须申请 ui.embedded 能力".into());
+        }
+        if embedded && has_ui {
+            return Err("嵌入式窗口模式由插件自有窗口呈现，不能再声明 ui 或 contributes".into());
+        }
+        if self.ui.is_some() && self.contributes.is_some() {
+            return Err("顶层 ui 与 contributes 不能同时声明".into());
+        }
+        let ui_ctx = UiValidationContext {
+            commands: &self.commands,
+            runtime: self.allows("ui.runtime"),
+        };
+        if let Some(doc) = &self.ui {
+            doc.validate(ui_ctx)?;
+        }
+        if let Some(contributions) = &self.contributes {
+            if contributions.tabs.is_empty() {
+                return Err("contributes 至少需要声明一个 tab".into());
+            }
+            contributions.validate(ui_ctx)?;
+        }
         Ok(())
     }
 }
@@ -290,6 +352,61 @@ pub enum Request {
         command: String,
         input: String,
     },
+    /// v7: initialize a persistent runtime UI worker (requires `ui.runtime`).
+    UiInit {
+        id: u64,
+        session: u64,
+    },
+    /// v7 embedded UI: initialize a plugin-owned window (requires `ui.embedded`).
+    UiWindowInit {
+        id: u64,
+        session: u64,
+    },
+    /// v7 embedded UI: set the host-client rectangle reserved for the plugin window.
+    UiRect {
+        id: u64,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    /// v7 embedded UI: toggle the embedded plugin window visibility.
+    UiVisible {
+        id: u64,
+        visible: bool,
+    },
+    /// v7 embedded UI: deliver the result of a host command requested by the plugin UI.
+    UiCommandResult {
+        id: u64,
+        request: u64,
+        ok: bool,
+        output: String,
+    },
+    /// v7 embedded UI: push host-maintained capability state such as serial connection status.
+    UiHostState {
+        id: u64,
+        state: UiHostState,
+    },
+    /// v7 embedded UI: deliver the result of a host action requested by the plugin UI.
+    UiHostResult {
+        id: u64,
+        request: u64,
+        ok: bool,
+        message: String,
+    },
+    /// v7 embedded UI: push one bounded panel emitted by a command or observer process.
+    UiPanel {
+        id: u64,
+        panel: Panel,
+    },
+    /// v7: deliver one component event to a runtime UI worker.
+    UiEvent {
+        id: u64,
+        component: String,
+        event: String,
+        #[serde(default)]
+        value: String,
+    },
 }
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -313,6 +430,10 @@ pub enum Response {
         id: u64,
         max_bytes: usize,
         timeout_ms: u64,
+        /// Optional inter-byte quiet window. When set, the host accumulates raw
+        /// bytes until this interval elapses after the latest byte.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_ms: Option<u64>,
     },
     /// v6: apply baud first, then purge. Omit both to query unread bytes.
     Configure {
@@ -338,6 +459,28 @@ pub enum Response {
         id: u64,
         code: String,
         message: String,
+    },
+    /// v7: register or replace the declarative schema for a manifest-declared tab/sidebar id.
+    UiUpdate {
+        id: u64,
+        registration: String,
+        schema: UiDocument,
+    },
+    /// v7 embedded UI: register the plugin-owned native window handle.
+    UiWindow {
+        id: u64,
+        handle: u64,
+    },
+    /// v7 embedded UI: ask the host to invoke a declared plugin command.
+    UiCommand {
+        request: u64,
+        command: String,
+        input: String,
+    },
+    /// v7 embedded UI: ask the host to apply a host-owned capability action.
+    UiHostAction {
+        request: u64,
+        action: UiHostAction,
     },
 }
 
@@ -423,6 +566,9 @@ mod tests {
             }],
             groups: vec![],
             serial_extensions: None,
+            ui_presentation: UiPresentation::Schema,
+            contributes: None,
+            ui: None,
             tab: Some("测试".into()),
         }
     }
@@ -552,12 +698,178 @@ mod tests {
             id: 3,
             max_bytes: 4096,
             timeout_ms: 250,
+            quiet_ms: None,
         })
         .unwrap();
         assert_eq!(
             read,
             r#"{"type":"read","id":3,"max_bytes":4096,"timeout_ms":250}"#
         );
+    }
+
+    #[test]
+    fn v7_ui_contributions_require_ui_capability_and_valid_schema() {
+        let mut m = manifest((7, 7), &["command", "ui"], false);
+        let doc = UiDocument {
+            version: UI_SCHEMA_VERSION,
+            root: UiNode::Stack {
+                children: vec![
+                    UiNode::HostSlot {
+                        slot: UiSlot::Connection,
+                        title: String::new(),
+                    },
+                    UiNode::Button {
+                        id: "check".into(),
+                        label: "Check".into(),
+                        icon: None,
+                        tone: UiTone::Neutral,
+                        action: UiAction::Command {
+                            command: "check".into(),
+                            input: None,
+                        },
+                    },
+                ],
+            },
+        };
+        m.contributes = Some(UiContributions {
+            tabs: vec![UiTabContribution {
+                id: "main".into(),
+                title: "Main".into(),
+                icon: None,
+                ui: doc.clone(),
+            }],
+            ..UiContributions::default()
+        });
+        assert!(m.validate().is_ok());
+
+        let mut missing = m.clone();
+        missing.capabilities.retain(|c| c != "ui");
+        assert!(missing.validate().is_err());
+
+        let impossible = manifest((6, 6), &["command", "ui"], false);
+        assert!(impossible.validate().is_err());
+
+        let mut runtime = manifest((7, 7), &["command", "ui", "ui.runtime"], false);
+        runtime.ui = Some(UiDocument {
+            version: UI_SCHEMA_VERSION,
+            root: UiNode::Button {
+                id: "emit".into(),
+                label: "Emit".into(),
+                icon: None,
+                tone: UiTone::Neutral,
+                action: UiAction::Event {
+                    event: "refresh".into(),
+                    payload: "x".into(),
+                },
+            },
+        });
+        assert!(runtime.validate().is_ok());
+    }
+
+    #[test]
+    fn v7_embedded_window_requires_capabilities_and_forbids_schema_docs() {
+        let mut embedded = manifest((7, 7), &["command", "ui", "ui.embedded"], false);
+        embedded.ui_presentation = UiPresentation::EmbeddedWindow;
+        assert!(embedded.validate().is_ok());
+
+        let mut missing = embedded.clone();
+        missing.capabilities.retain(|c| c != "ui.embedded");
+        assert!(missing.validate().is_err());
+
+        let mut missing_ui = embedded.clone();
+        missing_ui.capabilities.retain(|c| c != "ui");
+        assert!(missing_ui.validate().is_err());
+
+        let mut old_protocol = embedded.clone();
+        old_protocol.api_min = 6;
+        old_protocol.api_max = 6;
+        assert!(old_protocol.validate().is_err());
+
+        let mut with_schema = embedded.clone();
+        with_schema.ui = Some(UiDocument {
+            version: UI_SCHEMA_VERSION,
+            root: UiNode::Stack { children: vec![] },
+        });
+        assert!(with_schema.validate().is_err());
+
+        let mut with_contributions = embedded.clone();
+        with_contributions.contributes = Some(UiContributions {
+            tabs: vec![UiTabContribution {
+                id: "main".into(),
+                title: "Main".into(),
+                icon: None,
+                ui: UiDocument {
+                    version: UI_SCHEMA_VERSION,
+                    root: UiNode::Stack { children: vec![] },
+                },
+            }],
+            ..UiContributions::default()
+        });
+        assert!(with_contributions.validate().is_err());
+    }
+
+    #[test]
+    fn v7_embedded_host_messages_roundtrip() {
+        let state = UiHostState {
+            theme: UiThemeMode::Dark,
+            connection: Some(UiConnectionState {
+                connected: true,
+                status: "已连接".into(),
+                tone: UiTone::Success,
+                port: "COM3".into(),
+                label: "COM3".into(),
+                baud: 115200,
+                data_bits: UiDataBits::Eight,
+                parity: UiParity::None,
+                stop_bits: UiStopBits::One,
+                flow_control: UiFlowControl::None,
+                follow: true,
+                leased: false,
+                demo: false,
+                generation: 9,
+                observing: true,
+                can_observe: true,
+                running: false,
+                can_control: true,
+                shared_note: Some("与 串口页 共享该端口的同一会话与调度".into()),
+                options: vec![UiPortOption {
+                    port: "COM3".into(),
+                    label: "COM3".into(),
+                    demo: false,
+                    selected: false,
+                }],
+            }),
+        };
+        let request = Request::UiHostState { id: 4, state };
+        let line = serde_json::to_string(&request).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line).unwrap(),
+            Request::UiHostState { id: 4, .. }
+        ));
+        let action = serde_json::to_string(&Response::UiHostAction {
+            request: 5,
+            action: UiHostAction::SelectPort { port: Some("COM3".into()) },
+        })
+        .unwrap();
+        assert!(action.contains(r#""type":"ui_host_action""#));
+        assert!(action.contains(r#""type":"select_port""#));
+        let follow = serde_json::to_string(&UiHostAction::SelectPort { port: None }).unwrap();
+        assert_eq!(follow, r#"{"type":"select_port"}"#);
+        let configure = serde_json::to_string(&UiHostAction::ConfigurePort {
+            port: "COM3".into(),
+            baud: 9600,
+            data_bits: UiDataBits::Seven,
+            parity: UiParity::Even,
+            stop_bits: UiStopBits::Two,
+            flow_control: UiFlowControl::Hardware,
+            open: true,
+        })
+        .unwrap();
+        assert!(configure.contains(r#""type":"configure_port""#));
+        assert!(configure.contains(r#""data_bits":"seven""#));
+        assert!(configure.contains(r#""flow_control":"hardware""#));
+        let closed = serde_json::to_string(&UiHostAction::ClosePort).unwrap();
+        assert_eq!(closed, r#"{"type":"close_port"}"#);
     }
 
     #[test]

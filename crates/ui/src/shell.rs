@@ -51,6 +51,9 @@ impl Desktop {
             self.open_plugins(cx);
         }
         self.page = page;
+        if self.page == Page::Terminal {
+            self.reveal_pending_extensions();
+        }
         cx.notify();
     }
 
@@ -89,6 +92,34 @@ impl Desktop {
             .child(div().max_w_full().truncate().child(label.into()))
             .on_click(cx.listener(move |s, _, w, cx| {
                 action(s, w, cx);
+            }))
+    }
+
+    fn appearance_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let image = match self.appearance {
+            appearance::Mode::Dark => include_bytes!("../assets/icons/theme-dark.svg").as_slice(),
+            appearance::Mode::Light => include_bytes!("../assets/icons/theme-light.svg").as_slice(),
+        };
+        row()
+            .id("cycle-appearance")
+            // Exclude the button from the title bar's native drag hitbox.
+            .occlude()
+            .size(px(30.))
+            .flex_shrink_0()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(rgb(0x222832))
+            .hover(|d| d.bg(rgb(0x364250)))
+            .child(svg().data(image).size(px(19.)).text_color(rgb(TEXT)))
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
+            .on_click(cx.listener(|s, _, window, cx| {
+                s.appearance = s.appearance.next();
+                s.appearance.apply(window, cx);
+                s.refresh_embedded_states(&[]);
+                cx.notify();
             }))
     }
 
@@ -178,6 +209,7 @@ impl Desktop {
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.appearance.apply(window, cx);
+        self.sync_embedded_windows(window, cx);
         let status = self.status_label();
         let page = self.page.clone();
         let mut middle = div().flex().flex_1().min_h_0().child(self.nav(cx));
@@ -242,18 +274,7 @@ impl Render for Desktop {
                             }
                         )))
                         .child(div().flex_1())
-                        .child(Self::segment(
-                            cx,
-                            "toggle-rail",
-                            if self.inspector.hidden {
-                                "显示右栏"
-                            } else {
-                                "隐藏右栏"
-                            },
-                            false,
-                            true,
-                            |s, _, _| s.inspector.hidden = !s.inspector.hidden,
-                        ))
+                        .child(self.appearance_button(cx))
                         .when(!self.archive.replaying() && self.retry.is_some(), |d| {
                             d.child(Self::segment(
                                 cx,
@@ -303,11 +324,7 @@ impl Render for Desktop {
                     )
                     .child(muted(format!(
                         "缓存 {} / {}",
-                        if self.binary {
-                            self.events.len()
-                        } else {
-                            self.blocks.blocks().len()
-                        },
+                        self.blocks.blocks().len(),
                         uart::LIMIT
                     )))
                     .when(self.recording.running(), |d| d.child(muted("● 记录中")))

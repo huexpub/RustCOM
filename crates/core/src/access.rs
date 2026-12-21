@@ -585,6 +585,43 @@ impl Transaction {
         self.lease = Some(lease);
         reply
     }
+
+    /// Read a raw burst until the inter-byte quiet window expires. The overall
+    /// timeout remains the fallback for a device that never finishes a frame.
+    /// This is deliberately independent of CR/LF and uses the same stream as
+    /// `read`, so binary protocols can request a frame-shaped burst safely.
+    pub async fn read_quiet(
+        &mut self,
+        max_bytes: usize,
+        timeout: Duration,
+        quiet: Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if max_bytes == 0 || max_bytes > MAX_READ || timeout.is_zero() || quiet.is_zero() {
+            return Err("流式读取长度、总超时或安静窗口无效".into());
+        }
+        let started = Instant::now();
+        let Some(first) = self.read(max_bytes, timeout).await? else {
+            return Ok(None);
+        };
+        let mut bytes = first;
+        let mut last_data = Instant::now();
+        while bytes.len() < max_bytes {
+            let remaining_total = timeout.saturating_sub(started.elapsed());
+            let remaining_quiet = quiet.saturating_sub(last_data.elapsed());
+            let wait = remaining_total.min(remaining_quiet);
+            if wait.is_zero() {
+                break;
+            }
+            match self.read(max_bytes - bytes.len(), wait).await? {
+                Some(chunk) if !chunk.is_empty() => {
+                    bytes.extend_from_slice(&chunk);
+                    last_data = Instant::now();
+                }
+                _ => break,
+            }
+        }
+        Ok(Some(bytes))
+    }
     pub fn finish(mut self) {
         if let Some(lease) = &mut self.lease {
             lease.failed = false;

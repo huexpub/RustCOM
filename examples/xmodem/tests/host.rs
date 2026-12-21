@@ -275,6 +275,7 @@ fn drive_sender(session: &mut Session, mode: SenderMode) -> (HostRun, SenderPeer
                 id: n,
                 max_bytes,
                 timeout_ms,
+                ..
             } => {
                 assert_eq!(n, id);
                 assert!(
@@ -296,6 +297,7 @@ fn drive_sender(session: &mut Session, mode: SenderMode) -> (HostRun, SenderPeer
                 tx,
                 until,
                 timeout_ms,
+                ..
             } => {
                 assert_eq!(n, id);
                 assert!(
@@ -464,6 +466,7 @@ fn drive_receiver(session: &mut Session, peer: ReceiverPeer, id: u64) -> (HostRu
                 id: n,
                 max_bytes,
                 timeout_ms,
+                ..
             } => {
                 assert_eq!(n, id);
                 assert!((1..=4096).contains(&max_bytes));
@@ -479,6 +482,7 @@ fn drive_receiver(session: &mut Session, peer: ReceiverPeer, id: u64) -> (HostRu
                 tx,
                 until,
                 timeout_ms,
+                ..
             } => {
                 assert_eq!(n, id);
                 assert!(

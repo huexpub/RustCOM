@@ -1,0 +1,3 @@
+[submodule "private/plugins/rustcom_plugin_xmbus"]
+	path = private/plugins/rustcom_plugin_xmbus
+	url = git@git.lotenall.com:huex/rustcom_plugin_xmbus.git

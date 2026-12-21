@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! magic          9 bytes  b"RCOM-PKG\x01"
-//! metadata len   4 bytes  u32 little-endian, max 64 KiB
+//! metadata len   4 bytes  u32 little-endian, max 512 KiB
 //! metadata       JSON     exact bytes signed by the publisher
 //! payload        raw bytes of the declared entry executable, max 64 MiB
 //! signature      64 bytes raw Ed25519 signature over the exact metadata bytes
@@ -31,8 +31,8 @@ use std::{
 pub const PACKAGE_MAGIC: &[u8; 9] = b"RCOM-PKG\x01";
 pub const PACKAGE_FORMAT: u32 = 1;
 pub const PACKAGE_PLATFORM: &str = "windows-x86_64";
-pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-pub const MAX_PACKAGE_META_BYTES: usize = 64 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = rustcom_plugin_api::MAX_MANIFEST;
+pub const MAX_PACKAGE_META_BYTES: usize = 512 * 1024;
 pub const MAX_PACKAGE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 pub const PACKAGE_SIGNATURE_BYTES: usize = 64;
 

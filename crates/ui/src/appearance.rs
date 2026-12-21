@@ -1,5 +1,5 @@
 use super::{BG, BLUE, DIM, GREEN, LINE, PANEL, TEXT};
-use gpui::{App, Rgba, Window, WindowAppearance};
+use gpui::{App, Rgba, Window};
 use gpui_component::{Theme, ThemeMode};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
@@ -8,9 +8,9 @@ use std::cell::Cell;
 #[serde(rename_all = "lowercase")]
 pub(super) enum Mode {
     #[default]
+    #[serde(alias = "auto")]
     Dark,
     Light,
-    Auto,
 }
 
 // GPUI renders the desktop and its deferred paint callbacks on the UI thread.
@@ -20,16 +20,22 @@ thread_local! {
 }
 
 impl Mode {
-    fn resolve(self, system: WindowAppearance) -> ThemeMode {
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::Dark => Self::Light,
+            Self::Light => Self::Dark,
+        }
+    }
+
+    fn resolve(self) -> ThemeMode {
         match self {
             Self::Dark => ThemeMode::Dark,
             Self::Light => ThemeMode::Light,
-            Self::Auto => system.into(),
         }
     }
 
     pub(super) fn apply(self, window: &mut Window, cx: &mut App) {
-        let mode = self.resolve(window.appearance());
+        let mode = self.resolve();
         LIGHT.set(mode == ThemeMode::Light);
         if Theme::global(cx).mode != mode {
             Theme::change(mode, Some(window), cx);
@@ -37,7 +43,7 @@ impl Mode {
     }
 }
 
-pub(super) fn is_light() -> bool {
+pub(crate) fn is_light() -> bool {
     LIGHT.get()
 }
 
@@ -98,12 +104,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_auto_tracks_system_changes() {
-        for system in [WindowAppearance::Dark, WindowAppearance::VibrantLight] {
-            assert_eq!(Mode::Dark.resolve(system), ThemeMode::Dark);
-            assert_eq!(Mode::Light.resolve(system), ThemeMode::Light);
-            assert_eq!(Mode::Auto.resolve(system), ThemeMode::from(system));
-        }
+    fn appearance_cycle_visits_all_modes() {
+        assert_eq!(Mode::Dark.next(), Mode::Light);
+        assert_eq!(Mode::Light.next(), Mode::Dark);
+    }
+
+    #[test]
+    fn explicit_modes_and_legacy_auto_are_supported() {
+        assert_eq!(Mode::Dark.resolve(), ThemeMode::Dark);
+        assert_eq!(Mode::Light.resolve(), ThemeMode::Light);
+        let legacy: Mode = serde_json::from_str("\"auto\"").unwrap();
+        assert_eq!(legacy, Mode::Dark);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), "\"dark\"");
     }
 
     #[test]

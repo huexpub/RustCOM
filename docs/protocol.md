@@ -2,14 +2,14 @@
 
 [文档目录](README.md) · [编写插件](plugin-guide.md) · [更新与分发](updates.md)
 
-RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON，以 `\n` 结束，写完立即刷新。标准输出只承载协议，标准错误用于诊断。本文描述 API v1–v6、串口事务、面板和 `serial_extensions` 的实际约定；类型定义可从 [`crates/plugin-api`](../crates/plugin-api/src/lib.rs) 获取。
+RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON，以 `\n` 结束，写完立即刷新。标准输出只承载协议，标准错误用于诊断。本文描述 API v1–v7、串口事务、面板、声明式插件 UI 和 `serial_extensions` 的实际约定；类型定义可从 [`crates/plugin-api`](../crates/plugin-api/src/lib.rs) 获取。
 
 ## 基础约定
 
 - 每行消息包含换行符最多 **65,536 字节**，超长、未换行、非法 JSON、未知字段或多余消息均拒绝。
 - `invoke.input` 最大 **8,192 字节**。有 `fields` 的命令传 JSON 对象字符串；没有字段的离线命令使用插件页 HEX 输入；没有字段的串口命令传空字符串。
 - 请求消息带 `id`（宿主分配的 `u64`），插件的回复必须使用同一 `id`。插件每次只处理一个活动调用。
-- `hello/ready` 的 `api` 必须等于清单协商版本 `min(api_max, 6)`，`plugin` 必须等于清单 `id`。
+- `hello/ready` 的 `api` 必须等于清单协商版本 `min(api_max, 7)`，`plugin` 必须等于清单 `id`。
 - 插件进程以当前用户权限运行；宿主不把真实 COM 系统句柄传给插件，只通过绑定后的协议请求代理串口操作。
 - 串口调用成功以 `result` 结束，业务失败以 `error` 结束，随后进程以状态 0 退出；协议或链路错误通常由 SDK 报错并让进程非零退出。
 
@@ -21,10 +21,11 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 | 2 | 串口绑定 `bind`、只读观察 `events`/`view`、`exchange`、观察与命令面板 | 串口 12 秒 |
 | 3 | 事务内 `lines`/`line_state` 控制 DTR/RTS；`bind.usb_jtag` 元数据 | 串口 12 秒 |
 | 4 | 命令分组与输入字段、`confirm`、`timeout_secs`、`serial.flash` | 串口 12 秒，可用 `timeout_secs` 覆盖为 1–900 秒 |
-| 5 | 流式 `read(max_bytes, timeout_ms)` 与 `serial.stream` 能力 | 同上，流式操作每次调用最多 262,144 次 |
+| 5 | 流式 `read(max_bytes, timeout_ms)` 与 `serial.stream` 能力 | 同上，流式操作每次调用最多 262,144 次；可选 `quiet_ms` 静默窗口 |
 | 6 | 共享 FIFO 票据、`configure`/`configured`、`serial.configure` | 握手启动额度 30 秒，命令默认 45 秒；等待票据额度 `min(命令期限, 30 秒)`，取得事务后执行阶段再计命令期限 |
+| 7 | 声明式插件 UI Schema、`contributes`、`ui`/`ui.runtime`、`ui_init`/`ui_event`/`ui_update`；插件自有窗口 `ui_presentation: "embedded_window"` 与 `ui.embedded`（`ui_window_init`/`ui_window`/`ui_command`/`ui_command_result`/`ui_host_state`/`ui_panel` 等） | 同上；运行时 UI 初始化 10 秒，单次事件响应 5 秒，每请求最多 8 个页面更新；嵌入式窗口初始化 15 秒 |
 
-协议版本的协商结果总是 `min(api_max, 6)`。新增字段只在该版本协商后出现，低版本插件不会收到高版本消息。`timeout_secs` 的范围是 `1–900` 秒，确认界面会显示命令期限。
+协议版本的协商结果总是 `min(api_max, 7)`。新增字段只在该版本协商后出现，低版本插件不会收到高版本消息。`timeout_secs` 的范围是 `1–900` 秒，确认界面会显示命令期限。
 
 ## 握手、绑定与调用
 
@@ -39,6 +40,15 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 | `line_state` | `id`, `dtr`, `rts` | 对 `lines` 的确认 |
 | `configured` | `id`, `waiting` | API v6 对 `configure` 的确认，`waiting` 为非负未读字节数 |
 | `received` | `id`, `hex` | 对 `exchange`/`read`/只写的回复，HEX 可为空 |
+| `ui_init` | `id`, `session` | API v7 初始化持久 UI 工作进程，需要 `ui.runtime` |
+| `ui_event` | `id`, `component`, `event`, `value` | API v7 将组件事件送到持久 UI 工作进程 |
+| `ui_window_init` | `id`, `session` | API v7 初始化插件自有窗口，需要 `ui.embedded` |
+| `ui_rect` | `id`, `x`, `y`, `width`, `height` | API v7 嵌入式窗口：宿主为客户区预留的整数像素矩形 |
+| `ui_visible` | `id`, `visible` | API v7 嵌入式窗口：当前 Tab 是否显示 |
+| `ui_command_result` | `id`, `request`, `ok`, `output` | API v7 嵌入式窗口：宿主执行插件命令的结果 |
+| `ui_host_state` | `id`, `state` | API v7 嵌入式窗口：宿主能力状态（主题、串口连接、端口选项、观察/运行状态） |
+| `ui_host_result` | `id`, `request`, `ok`, `message` | API v7 嵌入式窗口：宿主能力动作的执行结果 |
+| `ui_panel` | `id`, `panel` | API v7 嵌入式窗口：命令或观察进程返回的面板 |
 
 插件发给宿主的消息：
 
@@ -47,11 +57,15 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 | `ready` | `api`, `plugin` | 确认握手 |
 | `view` | `id`, `panel` | 更新面板，每条命令最多 8 次 |
 | `exchange` | `id`, `tx`, `until`, `timeout_ms` | 写入 HEX 数据并等待结束符，或只写/只读 |
-| `read` | `id`, `max_bytes`, `timeout_ms` | API v5+ 无结束符分块读取 |
+| `read` | `id`, `max_bytes`, `timeout_ms`, `quiet_ms`（可选） | API v5+ 无结束符读取；指定 `quiet_ms` 时按字节间静默窗口聚合 |
 | `configure` | `id`, `baud`（可选）, `purge`（默认 false） | API v6 事务参数操作 |
 | `lines` | `id`, `dtr`（可选）, `rts`（可选） | 事务内控制线请求 |
 | `result` | `id`, `output` | 成功的最终文本结果 |
 | `error` | `id`, `code`, `message` | 失败的最终业务错误 |
+| `ui_update` | `id`, `registration`, `schema` | API v7 注册或替换清单声明的 Tab/侧栏 Schema，每请求最多 8 次 |
+| `ui_window` | `id`, `handle` | API v7 嵌入式窗口：登记插件自有窗口的 Win32 HWND |
+| `ui_command` | `request`, `command`, `input` | API v7 嵌入式窗口：请求宿主执行一条已声明命令 |
+| `ui_host_action` | `request`, `action` | API v7 嵌入式窗口：请求宿主执行串口选择/独立配置/打开/关闭/重连、只读观察或取消等能力动作 |
 
 握手示例：
 
@@ -76,6 +90,7 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 - `exchange.tx` 和 `exchange.until` 都是 JSON 十六进制字符串，分别最多 **4096 原始字节**（8192 个十六进制字符）。`timeout_ms` 范围 **1–240,000 ms**。
 - `tx` 非空时先写入数据；`until` 非空时等待结束符（按字节序列匹配），返回截至结束符的数据并保留尾部；`tx` 为空时只读，`until` 为空时只写。只写必须收到空的 `received` 回复。
 - `exchange` 超时会结束/失效当前事务；`read` 是 API v5+ 的流式读取，参数 `max_bytes` 范围 **1–4096**，`timeout_ms` 范围 1–240,000 ms。`read` 返回 1 到 `max_bytes` 字节；超时返回空 `hex`，**读取超时不释放事务租约**，插件可以继续读写或重试。需要清单协商 API v5+ 并声明 `serial.stream`。
+- `quiet_ms` 可选，范围 **1–240,000 ms**。设置后，宿主先等待首个字节，再持续收集后续字节，直到连续 `quiet_ms` 内没有新字节，或达到 `timeout_ms` 总期限，或达到 `max_bytes`。该窗口只依据原始字节到达时间，不使用 `CR/LF`，适合 Modbus 等二进制协议。
 - 断线、取消、RX 队列溢出、进程退出或调用超时会撤销租约并释放后续队列。普通 `exchange` 等待回复期间，终端人工发送会按 FIFO 排队。
 
 ### `configure`（API v6）
@@ -125,7 +140,7 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 
 ## 串口扩展描述 v1/v2
 
-`serial_extensions` 是清单可选对象，仅 API v4–v6 识别；v1 和 v2 不改变 JSON Lines 协议版本。描述版本 v1 只支持面板和工具栏；v2 增加可选的 `detection`、`floating`。未知版本或无效描述会被宿主跳过，插件自有页签和命令仍然可用；有效描述必须包含至少一个面板、工具栏动作、浮动动作或检测规则。
+`serial_extensions` 是清单可选对象，仅 API v4–v7 识别；v1 和 v2 不改变 JSON Lines 协议版本。描述版本 v1 只支持面板和工具栏；v2 增加可选的 `detection`、`floating`。未知版本或无效描述会被宿主跳过，插件自有页签和命令仍然可用；有效描述必须包含至少一个面板、工具栏动作、浮动动作或检测规则。RustCOM 只在串口页右侧「扩展」栏呈现这些内容，不在串口日志主体叠加徽标、快捷条或浮动窗口。
 
 ```json
 {
@@ -142,14 +157,15 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
       }
     ],
     "actions": [
-      { "id": "refresh", "command": "status", "effect": "query" },
-      { "id": "restart", "command": "restart", "effect": "control" }
+      { "id": "refresh", "command": "status", "effect": "query", "icon": "refresh" },
+      { "id": "restart", "command": "restart", "effect": "control", "icon": "info" }
     ],
     "toolbar": ["restart"],
     "floating": ["restart"],
     "detection": {
       "title": "示例设备",
       "rx_patterns": ["^BOOT:ready$"],
+      "rx_hex_patterns": ["FE A5"],
       "usb": [{ "vid": "1234", "pid": "5678" }, { "vid": "abcd" }]
     }
   }
@@ -160,10 +176,10 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 |---|---|
 | `version` | `1` 或 `2` |
 | `panels` | 最多 8 个；`id` 唯一且符合标识规则，`title` 非空，`view` 必须为 `key_value`，`fields` 1–16 个唯一字段名，`initial` 的行键必须属于 `fields`，`actions` 只能引用 `effect: "query"` 的动作 |
-| `actions` | 最多 16 个；`id` 和 `command` 合法且各自唯一；每个动作必须被面板、`toolbar` 或 `floating` 引用 |
-| `toolbar` | 唯一动作 ID 列表，只能引用 `control` 动作；每个动作对应清单中同 ID 的功能；工具栏动作显示在串口右栏 |
-| `floating` | v2 可选，最多 16 个唯一动作 ID，只能引用 `control` 动作；显示为当前串口页的浮动快捷卡片 |
-| `detection` | v2 可选；`title` 非空且最多 64 字符；`rx_patterns` 0–8 条且每条 1–256 字节、不含控制字符、不重复、不区分大小写多行正则；`usb` 0–8 项，`vid`/可选 `pid` 为 4 位十六进制字符且去重；至少一条规则 |
+| `actions` | 最多 16 个；`id` 和 `command` 合法且各自唯一；每个动作必须被面板、`toolbar` 或 `floating` 引用；可选 `icon` 使用小写 ASCII 内置图标名（字母、数字、`-`、`_`） |
+| `toolbar` | 唯一动作 ID 列表，只能引用 `control` 动作；每个动作对应清单中同 ID 的功能；作为右侧「扩展」工具中的快捷操作显示 |
+| `floating` | v2 可选，最多 16 个唯一动作 ID，只能引用 `control` 动作；兼容字段，与 `toolbar` 一样归并到右侧「扩展」工具的快捷操作区 |
+| `detection` | v2 可选；`title` 非空且最多 64 字符；`rx_patterns` 0–8 条且每条 1–256 字节、不含控制字符、不重复、不区分大小写多行正则；`rx_hex_patterns` 0–8 条十六进制字节串（可含空格），每条 1–64 字节、不重复；`usb` 0–8 项，`vid`/可选 `pid` 为 4 位十六进制字符且去重；三类规则合计至少一条 |
 
 扩展动作的 `command` 必须是插件清单中同 ID、没有输入字段的串口命令，并且插件声明 `serial.exchange` 与 `serial.control`。面板查询调用的 `Invoke.input` 固定为：
 
@@ -177,9 +193,62 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 {"version":1,"fields":[["status","就绪"]]}
 ```
 
-字段名必须属于该面板，最多 16 项，值不超过 256 字节且不含控制字符。控制动作输入为空，返回普通文本结果。宿主在动作执行前要求右栏「扩展」显式授权（`query` 与 `control` 分开），执行时检查插件状态、连接代次、动作白名单和忙碌状态，并沿用命令自身的 `confirm` 与共享 FIFO 队列；断线、禁用、移除或描述变化会清除授权和进行中的结果。
+字段名必须属于该面板，最多 16 项，值不超过 256 字节且不含控制字符。控制动作输入为空，返回普通文本结果。用户在右侧「扩展」中点击操作后直接发起执行，不叠加额外确认弹窗；宿主仍检查插件状态、连接代次、端口匹配、动作白名单和忙碌状态，并走共享 FIFO 事务队列。断线、禁用、移除或描述变化会清除进行中的结果与授权。
 
-`detection` 仅使用串口页当前连接已经收到的 RX 与端口枚举中的 USB VID/PID：RX 文本用 ANSI/UTF-8 增量解码并在 16 KiB 滚动尾窗中匹配正则，USB 条件直接匹配枚举结果；命中后在当前串口页显示设备关联徽标和浮动入口。识别不启动插件进程、不订阅新端口、不发送探测或复位命令；连接代次或端口变化、断开、插件禁用/移除/更新时清除关联，匹配结果带「RX 日志特征」或 USB `VID:PID` 依据。`floating` 动作只会在当前串口页端口匹配插件时显示，插件固定到其他端口时改用其自有页签。
+`detection` 仅使用串口页当前连接已经收到的 RX 与端口枚举中的 USB VID/PID。RX 文本用 ANSI/UTF-8 增量解码并在 16 KiB 滚动尾窗中匹配正则，`rx_hex_patterns` 直接对原始 RX 字节的 4 KiB 滚动尾窗做字节串匹配，USB 条件直接匹配枚举结果。命中后当前串口页会自动激活对应扩展并展开右侧「扩展」工具。若没有识别到设备，用户也可以打开右侧「扩展」，从当前串口可用的插件列表中选择要激活的扩展后显示其操作与面板。识别和手动激活都不启动探测进程、不订阅新端口、不发送探测或复位命令。连接代次或端口变化、断开、插件禁用/移除/更新时清除识别状态。插件固定到其他端口时不显示在当前串口页的扩展列表中。串口页扩展区由 RustCOM 核心布局和渲染，插件只能提供受校验的面板与动作声明。
+
+## 声明式插件 UI（API v7）
+
+API v7 允许插件通过 `ui`（单页）或 `contributes`（多页贡献点）声明自有页面的 UI Schema。Schema 由宿主校验并渲染，`contributes.tabs`、`sidebar_panels`、`toolbar`、`floating_actions` 取代按插件 ID 的宿主硬编码。
+
+- `ui` / `contributes` 需要清单声明 `ui` 能力，且协商版本必须为 v7。
+- `button` 的 `command` 动作只能引用无输入字段命令；`form` 渲染命令声明的全部字段并复用宿主命令管线与二次确认。
+- `host_slot` 提供宿主受控能力块：`connection`、`panels`、`result`。
+- `contributes` 的 Tab/侧栏 ID 可在运行时通过 `ui_update` 替换内容；需要清单声明 `ui.runtime`，并由宿主启动持久 UI 工作进程。
+
+运行时 UI 消息：
+
+```jsonl
+{"type":"hello","api":7,"plugin":"com.example.ui"}
+{"type":"ready","api":7,"plugin":"com.example.ui"}
+{"type":"ui_init","id":1,"session":1}
+{"type":"ui_update","id":1,"registration":"main","schema":{"version":1,"root":{"type":"stack","children":[]}}}
+{"type":"result","id":1,"output":"ready"}
+{"type":"ui_event","id":2,"component":"refresh","event":"refresh","value":""}
+{"type":"ui_update","id":2,"registration":"main","schema":{"version":1,"root":{"type":"stack","children":[]}}}
+{"type":"result","id":2,"output":"ok"}
+```
+
+Schema v1 嵌套最多 8 层、节点最多 256 个、容器子项最多 64 个；未知类型、未知字段、重复 ID 或超过上限的文档会被拒绝。单个 `ui_update` 响应行还受 65,536 字节行上限约束。
+
+### 插件自有窗口（`embedded_window`）
+
+`plugin.json` 设置 `"ui_presentation": "embedded_window"` 且声明 `ui` 与 `ui.embedded`（API v7）时，RustCOM 不在宿主进程内绘制插件页面，而是在插件自己的可执行进程中创建原生窗口并由插件自行渲染；宿主只负责登记 Tab、把 HWND 挂为子窗口、同步客户区矩形与显隐，并通过 JSON Lines 转发串口能力状态与命令/面板/动作请求。
+
+- 嵌入模式不能再声明 `ui` 或 `contributes` 文档；`ui.embedded` 需要先声明 `ui`。
+- 握手后宿主发送 `ui_window_init`；插件返回 `ui_window` 登记 HWND，并以 `result` 结束初始化（最长 15 秒）。宿主父窗口生命周期内不销毁插件进程，切到其他 Tab 时仅隐藏子窗口。
+- 插件用 `ui_command` 请求宿主执行清单中的已声明命令；宿主完成命令后回发 `ui_command_result`，并通过 `ui_panel` 推送该命令或只读观察进程产生的面板。
+- 宿主用 `ui_host_state` 推送当前主题与串口连接、端口选项。顶层 `theme` 为 `dark` 或 `light`，缺省时按 `dark` 处理。核心在插件初始化后及主题变化时推送当前模式。此字段仅提供模式，插件独立定义其亮色、暗色主题及各组件的具体颜色。`connection` 中包含当前生效的 `baud`、`data_bits`、`parity`、`stop_bits`、`flow_control`（默认分别为 `eight`、`none`、`one`、`none`，省略时按默认值处理）；插件用 `ui_host_action` 请求宿主能力动作，宿主以 `ui_host_result` 回复结果。可用动作包括：
+  - `select_port { port? }`：省略 `port` 时跟随串口页，指定 `port` 时固定一个端口。
+  - `configure_port { port, baud, data_bits?, parity?, stop_bits?, flow_control?, open? }`：为插件保存独立串口参数（默认 `eight`/`none`/`one`/`none`，`open` 默认 `false`）；`open:true` 时保存后立即打开所选端口。插件独立配置与 RustCOM 串口页可以不同；端口已由其他会话以相同参数打开时可共享，参数冲突会拒绝，已打开的同一端口需先关闭再改参数。
+  - `open_port`：打开插件已固定但尚未打开的端口。
+  - `close_port`：关闭或释放插件自己的固定端口租约；若端口同时被串口页或其他插件共享，只移除当前插件的租约。
+  - `reconnect_port`：重新连接插件已租用的固定端口。
+  - `toggle_observer`、`cancel_command`：切换只读观察或取消当前命令。
+- 插件窗口的布局与内部控件完全由插件进程决定；宿主只限制整体显示区域（排除标题栏、左侧导航、状态栏、右栏与已打开侧面板）。
+
+```jsonl
+{"type":"hello","api":7,"plugin":"com.example.window"}
+{"type":"ready","api":7,"plugin":"com.example.window"}
+{"type":"ui_window_init","id":1,"session":1}
+{"type":"ui_window","id":1,"handle":123456}
+{"type":"result","id":1,"output":"ready"}
+{"type":"ui_host_state","id":2,"state":{"theme":"dark","connection":{"connected":true,"status":"已连接","tone":"success","port":"COM3","label":"COM3","baud":115200,"data_bits":"eight","parity":"none","stop_bits":"one","flow_control":"none","follow":true,"leased":false,"demo":false,"generation":3,"observing":false,"can_observe":true,"running":false,"can_control":true,"options":[{"port":"COM3","label":"COM3","demo":false,"selected":false}]}}}
+{"type":"ui_host_action","request":5,"action":{"type":"configure_port","port":"COM3","baud":9600,"data_bits":"eight","parity":"none","stop_bits":"one","flow_control":"none","open":true}}
+{"type":"ui_command","request":1,"command":"query","input":"{}"}
+{"type":"ui_panel","id":3,"panel":{"title":"状态","rows":[["版本","1.0"]],"logs":["TX 01"],"notes":[]}}
+{"type":"ui_command_result","id":4,"request":1,"ok":true,"output":"完成"}
+```
 
 ## 错误处理
 

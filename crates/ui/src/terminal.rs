@@ -5,6 +5,7 @@ impl Desktop {
         self.idle_ms = ms;
         self.rebuild_blocks();
         self.text_rows.0.clear();
+        self.hex_rows.0.clear();
         if self.follow {
             if self.binary {
                 self.hex_scroll.scroll_to_end();
@@ -47,33 +48,21 @@ impl Desktop {
         } else {
             (index, None)
         };
-        let (seq, elapsed, timestamp, dir, bytes, block, expanded) = if self.binary {
-            let Some(e) = self.events.get(index) else {
-                return div().into_any_element();
-            };
-            (
-                e.seq,
-                e.elapsed,
-                e.timestamp,
-                e.dir,
-                &*e.bytes,
-                None,
-                &self.hex_rows,
-            )
-        } else {
-            let Some(b) = self.blocks.blocks().get(index) else {
-                return div().into_any_element();
-            };
-            (
-                b.seq,
-                b.elapsed,
-                b.timestamp,
-                b.dir,
-                &*b.bytes,
-                Some(b),
-                &self.text_rows,
-            )
+        let Some(record) = self.blocks.blocks().get(index) else {
+            return div().into_any_element();
         };
+        let seq = record.seq;
+        let elapsed = record.elapsed;
+        let timestamp = record.timestamp;
+        let dir = record.dir;
+        let bytes = &*record.bytes;
+        let block = (!self.binary).then_some(record);
+        let expanded = if self.binary {
+            &self.hex_rows
+        } else {
+            &self.text_rows
+        };
+        let merged_reads = self.binary.then(|| record.reads());
         let time_width = self.log_time_width();
         let rx = dir == Direction::Rx;
         let color = if rx { GREEN } else { BLUE };
@@ -147,18 +136,20 @@ impl Desktop {
                     })),
             );
             if open {
-                let source = self
-                    .events
-                    .binary_search_by_key(&seq, |e| e.seq)
-                    .ok()
-                    .and_then(|index| {
-                        let event = &self.events[index];
-                        Some(format!(
-                            "来源  {}  ·  事务 #{}",
-                            event.owner.as_deref()?,
-                            event.transaction?
-                        ))
-                    });
+                let mut source_parts = Vec::new();
+                if let Ok(index) = self.events.binary_search_by_key(&seq, |e| e.seq) {
+                    let event = &self.events[index];
+                    if let Some(owner) = event.owner.as_deref() {
+                        source_parts.push(format!("来源  {owner}"));
+                    }
+                    if let Some(transaction) = event.transaction {
+                        source_parts.push(format!("事务 #{transaction}"));
+                    }
+                }
+                if let Some(reads) = merged_reads.filter(|&reads| reads > 1) {
+                    source_parts.push(format!("合并 {reads} 次读取"));
+                }
+                let source = (!source_parts.is_empty()).then(|| source_parts.join("  ·  "));
                 let len = raw.len();
                 let encoded = hex(raw);
                 let copy = encoded.clone();
@@ -239,7 +230,7 @@ impl Desktop {
                                 .w_full()
                                 .text_size(px(13.))
                                 .whitespace_normal()
-                                .child(self.marked_hex(seq, encoded)),
+                                .child(self.marked_hex(record, encoded)),
                         )
                         .when_some(source, |d, s| d.child(muted(s)))
                         .children(self.annotation(seq, offset, raw.len())),
@@ -340,19 +331,16 @@ impl Desktop {
                     })),
                 )
             })
-            .when(!self.binary, |d| {
-                d.child(muted(if self.idle_ms == 0 {
-                    "按读取分块".to_string()
-                } else {
-                    format!("空闲 {} ms", self.idle_ms)
-                }))
-            })
+            .child(muted(if self.idle_ms == 0 {
+                "按读取分块".to_string()
+            } else {
+                format!("空闲 {} ms", self.idle_ms)
+            }))
             .child(div().flex_1())
             .when(live, |d| {
-                d.when_some(self.device_badge(cx), |d, badge| d.child(badge))
-                    .child(Self::button(
-                        cx,
-                        "follow",
+                d.child(Self::button(
+                    cx,
+                    "follow",
                         "跟随",
                         self.follow,
                         |s, _, _| {
@@ -406,9 +394,6 @@ impl Desktop {
             .when(!live, |d| d.child(self.replay_controls(cx)))
             .child(controls)
             .when(self.export_menu, |d| d.child(self.export_choices(cx)));
-        if live && self.has_extensions() {
-            main = main.child(self.extension_toolbar(cx));
-        }
         if self.find.only && !self.binary {
             main = main.child(
                 row()
@@ -434,7 +419,6 @@ impl Desktop {
                     .items_center()
                     .justify_center()
                     .gap_3()
-                    .when_some(self.device_floating(cx), |d, floating| d.child(floating))
                     .child(
                         div()
                             .text_color(rgb(GREEN))
@@ -464,16 +448,13 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .h_full();
-            let mut area = div()
+            let area = div()
                 .flex()
                 .flex_1()
                 .min_h_0()
                 .relative()
                 .child(log)
                 .when(self.map_len() >= 32, |d| d.child(self.log_map(cx)));
-            if live && let Some(floating) = self.device_floating(cx) {
-                area = area.child(floating);
-            }
             main = main.child(area);
         }
         if !live {

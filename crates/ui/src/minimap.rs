@@ -100,7 +100,7 @@ impl Desktop {
     }
     pub(super) fn map_len(&self) -> usize {
         if self.binary {
-            self.events.len()
+            self.blocks.blocks().len()
         } else if self.find.only {
             self.find.rows.len()
         } else {
@@ -108,6 +108,13 @@ impl Desktop {
         }
     }
     fn map_key(&self, row: usize) -> (u64, usize) {
+        if self.binary {
+            return self
+                .blocks
+                .blocks()
+                .get(row)
+                .map_or((0, 0), |block| (block.seq, 0));
+        }
         if self.find.only {
             return self.find.rows[row];
         }
@@ -231,9 +238,12 @@ impl Desktop {
     fn overview_key(&self, height: f32, bins: usize, n: usize) -> OverviewKey {
         let (front, back, len) = if self.binary {
             (
-                self.events.front().map_or(0, |e| e.seq),
-                self.events.back().map_or(0, |e| e.seq),
-                self.events.len(),
+                self.blocks.blocks().front().map_or(0, |block| block.seq),
+                self.blocks
+                    .blocks()
+                    .back()
+                    .map_or(0, |block| block.last_seq()),
+                self.blocks.blocks().len(),
             )
         } else {
             (
@@ -324,9 +334,9 @@ impl Desktop {
             let row = i * n / bins;
             let y = i as f32 * step + (step - h) / 2.;
             if self.binary {
-                let e = &self.events[row];
-                let color = if e.dir == Direction::Rx { GREEN } else { BLUE };
-                push(4., y, (e.bytes.len().min(32) * 2) as f32, color);
+                let block = &self.blocks.blocks()[row];
+                let color = if block.dir == Direction::Rx { GREEN } else { BLUE };
+                push(4., y, (block.bytes.len().min(32) * 2) as f32, color);
                 continue;
             }
             let (seq, line) = self.sample_key(i, bins, n);

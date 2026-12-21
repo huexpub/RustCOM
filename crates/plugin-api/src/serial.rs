@@ -24,6 +24,9 @@ pub struct SerialAction {
     pub id: String,
     pub command: String,
     pub effect: SerialEffect,
+    /// Safe built-in icon name rendered by the host. Arbitrary SVG is not loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,24 +52,48 @@ pub struct SerialUsbMatch {
     pub pid: Option<String>,
 }
 
-/// Passive association rule declared by a plugin. Any RX regex or USB ID matches.
+/// Passive association rule declared by a plugin. Any RX regex, raw RX byte
+/// pattern or USB ID matches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SerialDetection {
     pub title: String,
     #[serde(default)]
     pub rx_patterns: Vec<String>,
+    /// Hex byte sequences (optional whitespace, 1..=64 bytes each), matched
+    /// directly against a bounded rolling RX byte window. Intended for binary
+    /// protocols whose frames cannot be reliably matched as text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rx_hex_patterns: Vec<String>,
     #[serde(default)]
     pub usb: Vec<SerialUsbMatch>,
 }
 fn hex_id(value: &str) -> bool {
     value.len() == 4 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
+/// Decode a hex byte pattern such as `"FE A5"` or `"fea5"`.
+/// Returns `None` for empty, odd-length, oversized or non-hex input.
+pub fn decode_hex_pattern(value: &str) -> Option<Vec<u8>> {
+    let compact: String = value.split_whitespace().collect();
+    if compact.is_empty() || compact.len() > 128 || compact.len() % 2 != 0 {
+        return None;
+    }
+    if !compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(compact.len() / 2);
+    for pair in compact.as_bytes().chunks_exact(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    Some(bytes)
+}
 impl SerialDetection {
     pub fn valid(&self) -> bool {
-        let rules = self.rx_patterns.len() + self.usb.len();
+        let rules = self.rx_patterns.len() + self.rx_hex_patterns.len() + self.usb.len();
         rules > 0
             && self.rx_patterns.len() <= MAX_DETECTION_RULES
+            && self.rx_hex_patterns.len() <= MAX_DETECTION_RULES
             && self.usb.len() <= MAX_DETECTION_RULES
             && label(&self.title)
             && self.rx_patterns.iter().all(|pattern| {
@@ -79,6 +106,22 @@ impl SerialDetection {
                 .iter()
                 .all(|rule| hex_id(&rule.vid) && rule.pid.as_deref().is_none_or(hex_id))
             && self.rx_patterns.iter().collect::<HashSet<_>>().len() == self.rx_patterns.len()
+            && self
+                .rx_hex_patterns
+                .iter()
+                .all(|pattern| decode_hex_pattern(pattern).is_some())
+            && self
+                .rx_hex_patterns
+                .iter()
+                .map(|pattern| {
+                    pattern
+                        .split_whitespace()
+                        .collect::<String>()
+                        .to_ascii_uppercase()
+                })
+                .collect::<HashSet<_>>()
+                .len()
+                == self.rx_hex_patterns.len()
             && self
                 .usb
                 .iter()
@@ -136,6 +179,13 @@ pub fn valid_fields(fields: &[[String; 2]]) -> bool {
         })
 }
 
+fn icon_name(value: &str) -> bool {
+    (1..=32).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+}
+
 fn unique(ids: &[String]) -> bool {
     let mut seen = HashSet::new();
     ids.iter().all(|key| identifier(key) && seen.insert(key))
@@ -169,6 +219,7 @@ impl SerialExtensions {
                     && ids.insert(&a.id)
                     && identifier(&a.command)
                     && commands.insert(&a.command)
+                    && a.icon.as_deref().is_none_or(icon_name)
             })
             && self.panels.iter().all(|p| {
                 identifier(&p.id)
@@ -234,6 +285,7 @@ mod tests {
                     id: command.into(),
                     command: command.into(),
                     effect,
+                    icon: None,
                 });
             }
         }
@@ -250,6 +302,7 @@ mod tests {
         SerialDetection {
             title: "测试设备".into(),
             rx_patterns: vec![r"^\s*ready:1".into()],
+            rx_hex_patterns: vec![],
             usb: vec![SerialUsbMatch {
                 vid: "303A".into(),
                 pid: Some("1001".into()),
@@ -299,6 +352,7 @@ mod tests {
             id: "spare".into(),
             command: "spare".into(),
             effect: SerialEffect::Control,
+            icon: None,
         });
         assert!(!v.valid(), "unreferenced actions stay invalid");
     }
@@ -346,5 +400,42 @@ mod tests {
         let raw = json!({"version":2,"detection":{"title":"x","rx_patterns":["["]}});
         let invalid: SerialExtensions = serde_json::from_value(raw).unwrap();
         assert!(!invalid.valid());
+    }
+
+    #[test]
+    fn hex_rx_patterns_support_binary_detection() {
+        let detection = SerialDetection {
+            title: "xMbus".into(),
+            rx_patterns: vec![],
+            rx_hex_patterns: vec!["FE A5".into()],
+            usb: vec![],
+        };
+        assert!(detection.valid());
+        assert_eq!(decode_hex_pattern("FE A5"), Some(vec![0xFE, 0xA5]));
+        assert_eq!(decode_hex_pattern("fea5"), Some(vec![0xFE, 0xA5]));
+        assert_eq!(decode_hex_pattern("FEA"), None);
+        assert_eq!(decode_hex_pattern("GG"), None);
+        assert_eq!(decode_hex_pattern(" "), None);
+        for bad in ["", "FEA", "GG", "00 FF 0"] {
+            let invalid = SerialDetection {
+                rx_hex_patterns: vec![bad.into()],
+                ..detection.clone()
+            };
+            assert!(!invalid.valid(), "{bad}");
+        }
+        let dup = SerialDetection {
+            rx_hex_patterns: vec!["FE A5".into(), "fea5".into()],
+            ..detection
+        };
+        assert!(!dup.valid());
+        let parsed: SerialExtensions = serde_json::from_value(json!({
+            "version": 2,
+            "detection": {
+                "title": "xMbus",
+                "rx_hex_patterns": ["FE A5"]
+            }
+        }))
+        .unwrap();
+        assert!(parsed.valid());
     }
 }

@@ -1,4 +1,4 @@
-use rustcom_plugin_api::{MAX_LINE, Manifest};
+use rustcom_plugin_api::{MAX_MANIFEST, Manifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -77,11 +77,11 @@ impl Entry {
         let source = dir.canonicalize().map_err(error)?;
         let file = File::open(local_file(&source, "plugin.json")?).map_err(error)?;
         let mut data = Vec::new();
-        file.take((MAX_LINE + 1) as u64)
+        file.take((MAX_MANIFEST + 1) as u64)
             .read_to_end(&mut data)
             .map_err(error)?;
-        if data.len() > MAX_LINE {
-            return Err("插件清单超过 64 KiB".into());
+        if data.len() > MAX_MANIFEST {
+            return Err("插件清单超过 256 KiB".into());
         }
         let manifest: Manifest =
             serde_json::from_slice(&data).map_err(|e| format!("清单错误 · {e}"))?;

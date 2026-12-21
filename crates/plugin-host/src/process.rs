@@ -1,8 +1,9 @@
 use crate::jobs::Task;
 use crate::registry::{Entry, error};
 use rustcom_plugin_api::{
-    MAX_CONFIG_CHANGES, MAX_EXCHANGE_MS, MAX_EXCHANGES, MAX_LINE, MAX_READ, MAX_STREAM_OPS, Panel,
-    Request, Response, WireEvent,
+    MAX_CONFIG_CHANGES, MAX_EXCHANGE_MS, MAX_EXCHANGES, MAX_INPUT, MAX_LINE, MAX_READ,
+    MAX_STREAM_OPS, Panel, Request, Response, UiHostAction, UiHostState, UiValidationContext,
+    WireEvent,
 };
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
@@ -245,6 +246,7 @@ async fn communicate(
                 id: n,
                 max_bytes,
                 timeout_ms,
+                quiet_ms,
             } if n == id && ops < max_ops => {
                 if !stream {
                     return Err("插件未获串口流式读取权限".into());
@@ -257,9 +259,22 @@ async fn communicate(
                     return Err("不支持的流式读取长度或超时".into());
                 }
                 ops += 1;
-                let data = transaction
-                    .read(max_bytes, Duration::from_millis(timeout_ms))
-                    .await?;
+                let data = if let Some(quiet_ms) = quiet_ms {
+                    if !(1..=MAX_EXCHANGE_MS).contains(&quiet_ms) {
+                        return Err("不支持的安静窗口时长".into());
+                    }
+                    transaction
+                        .read_quiet(
+                            max_bytes,
+                            Duration::from_millis(timeout_ms),
+                            Duration::from_millis(quiet_ms),
+                        )
+                        .await?
+                } else {
+                    transaction
+                        .read(max_bytes, Duration::from_millis(timeout_ms))
+                        .await?
+                };
                 send(
                     pipe,
                     &Request::Received {
@@ -383,6 +398,675 @@ async fn observe(
                 || !panel.title.is_empty()
             {
                 panels.send(panel).await.map_err(error)?;
+            }
+        }
+    }
+}
+
+pub(super) enum UiEventRequest {
+    Event {
+        component: String,
+        event: String,
+        value: String,
+    },
+    Rect {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    Visible {
+        visible: bool,
+    },
+    CommandResult {
+        request: u64,
+        ok: bool,
+        output: String,
+    },
+    HostState {
+        state: UiHostState,
+    },
+    HostResult {
+        request: u64,
+        ok: bool,
+        message: String,
+    },
+    Panel {
+        panel: Panel,
+    },
+}
+
+fn ui_registration_allowed(entry: &Entry, registration: &str) -> bool {
+    entry
+        .manifest
+        .contributes
+        .as_ref()
+        .is_some_and(|contributions| {
+            contributions
+                .registration_ids()
+                .any(|id| id == registration)
+        })
+        || (entry.manifest.ui.is_some() && registration == "main")
+}
+
+async fn ui_reply(
+    rx: &mut Reader,
+    id: u64,
+    entry: &Entry,
+    updates: &std::sync::mpsc::Sender<crate::RuntimeUiEvent>,
+) -> Result<(), String> {
+    let mut sent = 0usize;
+    loop {
+        match receive(rx).await? {
+            Response::UiUpdate {
+                id: reply_id,
+                registration,
+                schema,
+            } if reply_id == id => {
+                if sent >= 8 {
+                    return Err("单次 UI 事件最多返回 8 个页面更新".into());
+                }
+                if !ui_registration_allowed(entry, &registration) {
+                    return Err(format!("运行时 UI 注册了未声明的页面 {registration}"));
+                }
+                schema.validate(UiValidationContext {
+                    commands: &entry.manifest.commands,
+                    runtime: entry.manifest.allows("ui.runtime"),
+                })?;
+                sent += 1;
+                let _ = updates.send(crate::RuntimeUiEvent::Schema {
+                    plugin: entry.manifest.id.clone(),
+                    registration,
+                    schema,
+                });
+            }
+            Response::Result { id: reply_id, .. } if reply_id == id => return Ok(()),
+            Response::Error {
+                id: reply_id,
+                code,
+                message,
+            } if reply_id == id => return Err(format!("{code} · {message}")),
+            _ => return Err("运行时 UI 响应 ID 或类型不匹配".into()),
+        }
+    }
+}
+
+/// Persistent UI-only process. It owns declarative page state and receives component events;
+/// serial commands remain separate host-authorized invocations.
+pub(super) async fn ui_session(
+    entry: Entry,
+    mut requests: mpsc::UnboundedReceiver<UiEventRequest>,
+    updates: std::sync::mpsc::Sender<crate::RuntimeUiEvent>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<(), String> {
+    let path = entry.verify()?;
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let mut child = cmd
+        .current_dir(&entry.source)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动插件 UI 进程 · {e}"))?;
+    #[cfg(windows)]
+    let process_tree = process_tree::Job::attach(&child).map_err(error)?;
+    let mut stderr = child.stderr.take().ok_or("缺少诊断管道")?;
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    let mut tx = child.stdin.take().ok_or("缺少插件输入管道")?;
+    let mut rx = BufReader::new(child.stdout.take().ok_or("缺少插件输出管道")?);
+    let api = entry.manifest.protocol();
+    let plugin = entry.manifest.id.clone();
+    let init_entry = entry.clone();
+    let init_updates = updates.clone();
+    let init = async move {
+        send(
+            &mut tx,
+            &Request::Hello {
+                api,
+                plugin: plugin.clone(),
+            },
+        )
+        .await?;
+        match receive(&mut rx).await? {
+            Response::Ready {
+                api: ready_api,
+                plugin: ready_plugin,
+            } if ready_api == api && ready_plugin == plugin => {}
+            _ => return Err::<(ChildStdin, Reader), String>("插件 UI 握手失败".into()),
+        }
+        send(
+            &mut tx,
+            &Request::UiInit {
+                id: 1,
+                session: 1,
+            },
+        )
+        .await?;
+        ui_reply(&mut rx, 1, &init_entry, &init_updates).await?;
+        Ok::<(ChildStdin, Reader), String>((tx, rx))
+    };
+    let (mut tx, mut rx) = match tokio::select! {
+        biased;
+        _ = &mut stop => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Ok(());
+        }
+        result = tokio::time::timeout(Duration::from_secs(10), init) => {
+            match result {
+                Ok(result) => result,
+                Err(_) => Err("插件 UI 初始化超时".into()),
+            }
+        }
+    } {
+        Ok(pair) => pair,
+        Err(message) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let _ = updates.send(crate::RuntimeUiEvent::Error {
+                plugin: entry.manifest.id.clone(),
+                message,
+            });
+            #[cfg(windows)]
+            drop(process_tree);
+            return Ok(());
+        }
+    };
+    let mut next_id = 2u64;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                #[cfg(windows)]
+                drop(process_tree);
+                return Ok(());
+            }
+            request = requests.recv() => {
+                let Some(request) = request else {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    #[cfg(windows)]
+                    drop(process_tree);
+                    return Ok(());
+                };
+                let UiEventRequest::Event {
+                    component,
+                    event,
+                    value,
+                } = request
+                else {
+                    continue;
+                };
+                let id = next_id;
+                next_id = next_id.wrapping_add(1).max(1);
+                let reply = async {
+                    send(
+                        &mut tx,
+                        &Request::UiEvent {
+                            id,
+                            component,
+                            event,
+                            value,
+                        },
+                    )
+                    .await?;
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        ui_reply(&mut rx, id, &entry, &updates),
+                    )
+                    .await
+                    .map_err(|_| "插件 UI 事件响应超时".to_string())?
+                }
+                .await;
+                if let Err(message) = reply {
+                    let _ = updates.send(crate::RuntimeUiEvent::Error {
+                        plugin: entry.manifest.id.clone(),
+                        message: message.clone(),
+                    });
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    #[cfg(windows)]
+                    drop(process_tree);
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn embedded_init_reply(
+    rx: &mut Reader,
+    id: u64,
+    entry: &Entry,
+    updates: &std::sync::mpsc::Sender<crate::RuntimeUiEvent>,
+) -> Result<(), String> {
+    loop {
+        match receive(rx).await? {
+            Response::UiWindow {
+                id: reply_id,
+                handle,
+            } if reply_id == id => {
+                if handle == 0 {
+                    return Err("插件返回了无效的窗口句柄".into());
+                }
+                let _ = updates.send(crate::RuntimeUiEvent::Window {
+                    plugin: entry.manifest.id.clone(),
+                    handle,
+                });
+            }
+            Response::UiCommand {
+                request,
+                command,
+                input,
+            } => {
+                if !entry
+                    .manifest
+                    .commands
+                    .iter()
+                    .any(|declared| declared.id == command)
+                    || input.len() > MAX_INPUT
+                {
+                    return Err("嵌入式 UI 请求了未声明的命令或输入过长".into());
+                }
+                let _ = updates.send(crate::RuntimeUiEvent::Command {
+                    plugin: entry.manifest.id.clone(),
+                    request,
+                    command,
+                    input,
+                });
+            }
+            Response::UiUpdate {
+                id: reply_id,
+                registration,
+                schema,
+            } if reply_id == id => {
+                if !ui_registration_allowed(entry, &registration) {
+                    return Err(format!("运行时 UI 注册了未声明的页面 {registration}"));
+                }
+                schema.validate(UiValidationContext {
+                    commands: &entry.manifest.commands,
+                    runtime: entry.manifest.allows("ui.runtime"),
+                })?;
+                let _ = updates.send(crate::RuntimeUiEvent::Schema {
+                    plugin: entry.manifest.id.clone(),
+                    registration,
+                    schema,
+                });
+            }
+            Response::Result { id: reply_id, .. } if reply_id == id => return Ok(()),
+            Response::Error {
+                id: reply_id,
+                code,
+                message,
+            } if reply_id == id => return Err(format!("{code} · {message}")),
+            Response::UiHostAction {
+                request,
+                action,
+            } => embedded_host_action(&entry.manifest.id, request, action, updates)?,
+            other => return Err(format!("嵌入式 UI 初始化响应无效：{other:?}")),
+        }
+    }
+}
+
+fn embedded_port_name_valid(port: &str) -> bool {
+    !port.is_empty() && port.len() <= 512 && !port.chars().any(char::is_control)
+}
+
+fn embedded_host_action(
+    plugin: &str,
+    request: u64,
+    action: UiHostAction,
+    updates: &std::sync::mpsc::Sender<crate::RuntimeUiEvent>,
+) -> Result<(), String> {
+    match &action {
+        UiHostAction::SelectPort { port: Some(port) } if !embedded_port_name_valid(port) => {
+            return Err("嵌入式 UI 请求了无效的串口名称".into());
+        }
+        UiHostAction::ConfigurePort { port, baud, .. } => {
+            if !embedded_port_name_valid(port) {
+                return Err("嵌入式 UI 请求了无效的串口名称".into());
+            }
+            if !(50..=4_000_000).contains(baud) {
+                return Err("嵌入式 UI 请求了无效的波特率".into());
+            }
+        }
+        _ => {}
+    }
+    let _ = updates.send(crate::RuntimeUiEvent::HostAction {
+        plugin: plugin.to_owned(),
+        request,
+        action,
+    });
+    Ok(())
+}
+
+fn fit_panel(id: u64, mut panel: Panel) -> Panel {
+    loop {
+        let fits = serde_json::to_vec(&Request::UiPanel {
+            id,
+            panel: panel.clone(),
+        })
+        .map(|bytes| bytes.len() + 1 <= MAX_LINE)
+        .unwrap_or(true);
+        if fits {
+            return panel;
+        }
+        if !panel.notes.is_empty() {
+            panel.notes.clear();
+        } else if !panel.logs.is_empty() {
+            panel.logs.remove(0);
+        } else if !panel.rows.is_empty() {
+            panel.rows.pop();
+        } else {
+            return panel;
+        }
+    }
+}
+
+fn embedded_response(
+    response: Response,
+    entry: &Entry,
+    updates: &std::sync::mpsc::Sender<crate::RuntimeUiEvent>,
+) -> Result<(), String> {
+    match response {
+        Response::UiWindow { handle, .. } => {
+            if handle == 0 {
+                return Err("插件返回了无效的窗口句柄".into());
+            }
+            let _ = updates.send(crate::RuntimeUiEvent::Window {
+                plugin: entry.manifest.id.clone(),
+                handle,
+            });
+            Ok(())
+        }
+        Response::UiCommand {
+            request,
+            command,
+            input,
+        } => {
+            if !entry
+                .manifest
+                .commands
+                .iter()
+                .any(|declared| declared.id == command)
+                || input.len() > MAX_INPUT
+            {
+                return Err("嵌入式 UI 请求了未声明的命令或输入过长".into());
+            }
+            let _ = updates.send(crate::RuntimeUiEvent::Command {
+                plugin: entry.manifest.id.clone(),
+                request,
+                command,
+                input,
+            });
+            Ok(())
+        }
+        Response::UiUpdate {
+            id: _,
+            registration,
+            schema,
+        } => {
+            if !ui_registration_allowed(entry, &registration) {
+                return Err(format!("运行时 UI 注册了未声明的页面 {registration}"));
+            }
+            schema.validate(UiValidationContext {
+                commands: &entry.manifest.commands,
+                runtime: entry.manifest.allows("ui.runtime"),
+            })?;
+            let _ = updates.send(crate::RuntimeUiEvent::Schema {
+                plugin: entry.manifest.id.clone(),
+                registration,
+                schema,
+            });
+            Ok(())
+        }
+        Response::Result { .. } => Ok(()),
+        Response::Error {
+            id: _,
+            code,
+            message,
+        } => {
+            let _ = updates.send(crate::RuntimeUiEvent::Error {
+                plugin: entry.manifest.id.clone(),
+                message: format!("{code} · {message}"),
+            });
+            Ok(())
+        }
+        Response::UiHostAction {
+            request,
+            action,
+        } => embedded_host_action(&entry.manifest.id, request, action, updates),
+        other => Err(format!("嵌入式 UI 返回了意外响应：{other:?}")),
+    }
+}
+
+/// Persistent plugin-owned UI window session. The plugin creates its own
+/// rendering tree/window; the host only exchanges native handle, geometry,
+/// visibility and command requests over the existing JSON Lines pipe.
+pub(super) async fn embedded_ui_session(
+    entry: Entry,
+    mut requests: mpsc::UnboundedReceiver<UiEventRequest>,
+    updates: std::sync::mpsc::Sender<crate::RuntimeUiEvent>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<(), String> {
+    let path = entry.verify()?;
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    cmd.env("RUSTCOM_PLUGIN_UI_MODE", "embedded_window");
+    let mut child = cmd
+        .current_dir(&entry.source)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动插件嵌入式 UI 进程 · {e}"))?;
+    #[cfg(windows)]
+    let process_tree = process_tree::Job::attach(&child).map_err(error)?;
+    let mut stderr = child.stderr.take().ok_or("缺少诊断管道")?;
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    let mut tx = child.stdin.take().ok_or("缺少插件输入管道")?;
+    let mut rx = BufReader::new(child.stdout.take().ok_or("缺少插件输出管道")?);
+    let api = entry.manifest.protocol();
+    let plugin = entry.manifest.id.clone();
+    let init_entry = entry.clone();
+    let init_updates = updates.clone();
+    let init = async move {
+        send(
+            &mut tx,
+            &Request::Hello {
+                api,
+                plugin: plugin.clone(),
+            },
+        )
+        .await?;
+        match receive(&mut rx).await? {
+            Response::Ready {
+                api: ready_api,
+                plugin: ready_plugin,
+            } if ready_api == api && ready_plugin == plugin => {}
+            _ => return Err::<(ChildStdin, Reader), String>("插件嵌入式 UI 握手失败".into()),
+        }
+        send(
+            &mut tx,
+            &Request::UiWindowInit {
+                id: 1,
+                session: 1,
+            },
+        )
+        .await?;
+        embedded_init_reply(&mut rx, 1, &init_entry, &init_updates).await?;
+        Ok::<(ChildStdin, Reader), String>((tx, rx))
+    };
+    let (mut tx, mut rx) = match tokio::select! {
+        biased;
+        _ = &mut stop => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Ok(());
+        }
+        result = tokio::time::timeout(Duration::from_secs(15), init) => match result {
+            Ok(result) => result,
+            Err(_) => Err("插件嵌入式 UI 初始化超时".into()),
+        },
+    } {
+        Ok(pair) => pair,
+        Err(message) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let _ = updates.send(crate::RuntimeUiEvent::Error {
+                plugin: entry.manifest.id.clone(),
+                message,
+            });
+            #[cfg(windows)]
+            drop(process_tree);
+            return Ok(());
+        }
+    };
+
+    let (response_tx, mut response_rx) =
+        mpsc::unbounded_channel::<Result<Response, String>>();
+    tokio::spawn(async move {
+        loop {
+            let result = receive(&mut rx).await;
+            let failed = result.is_err();
+            if response_tx.send(result).is_err() || failed {
+                break;
+            }
+        }
+    });
+
+    let mut next_id = 2u64;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                #[cfg(windows)]
+                drop(process_tree);
+                return Ok(());
+            }
+            request = requests.recv() => {
+                let Some(request) = request else {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    #[cfg(windows)]
+                    drop(process_tree);
+                    return Ok(());
+                };
+                let id = next_id;
+                next_id = next_id.wrapping_add(1).max(1);
+                let message = match request {
+                    UiEventRequest::Event { component, event, value } => Request::UiEvent {
+                        id,
+                        component,
+                        event,
+                        value,
+                    },
+                    UiEventRequest::Rect { x, y, width, height } => Request::UiRect {
+                        id,
+                        x,
+                        y,
+                        width: width.max(1),
+                        height: height.max(1),
+                    },
+                    UiEventRequest::Visible { visible } => Request::UiVisible { id, visible },
+                    UiEventRequest::CommandResult { request, ok, output } => {
+                        Request::UiCommandResult {
+                            id,
+                            request,
+                            ok,
+                            output,
+                        }
+                    }
+                    UiEventRequest::HostState { state } => Request::UiHostState { id, state },
+                    UiEventRequest::HostResult {
+                        request,
+                        ok,
+                        message,
+                    } => Request::UiHostResult {
+                        id,
+                        request,
+                        ok,
+                        message,
+                    },
+                    UiEventRequest::Panel { panel } => Request::UiPanel {
+                        id,
+                        panel: fit_panel(id, panel),
+                    },
+                };
+                if let Err(message) = send(&mut tx, &message).await {
+                    let _ = updates.send(crate::RuntimeUiEvent::Error {
+                        plugin: entry.manifest.id.clone(),
+                        message: message.clone(),
+                    });
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    #[cfg(windows)]
+                    drop(process_tree);
+                    return Err(message);
+                }
+            }
+            response = response_rx.recv() => {
+                match response {
+                    Some(Ok(response)) => {
+                        if let Err(message) = embedded_response(response, &entry, &updates) {
+                            let _ = updates.send(crate::RuntimeUiEvent::Error {
+                                plugin: entry.manifest.id.clone(),
+                                message: message.clone(),
+                            });
+                            let _ = child.start_kill();
+                            let _ = child.wait().await;
+                            #[cfg(windows)]
+                            drop(process_tree);
+                            return Err(message);
+                        }
+                    }
+                    Some(Err(message)) => {
+                        let _ = updates.send(crate::RuntimeUiEvent::Error {
+                            plugin: entry.manifest.id.clone(),
+                            message: message.clone(),
+                        });
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        #[cfg(windows)]
+                        drop(process_tree);
+                        return Err(message);
+                    }
+                    None => {
+                        let message = "插件嵌入式 UI 进程已退出".to_string();
+                        let _ = updates.send(crate::RuntimeUiEvent::Error {
+                            plugin: entry.manifest.id.clone(),
+                            message: message.clone(),
+                        });
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        #[cfg(windows)]
+                        drop(process_tree);
+                        return Err(message);
+                    }
+                }
             }
         }
     }

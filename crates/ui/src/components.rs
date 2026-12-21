@@ -79,4 +79,36 @@ impl Desktop {
             base.bg(rgb(0x1c222a)).text_color(rgb(0x667382))
         }
     }
+
+    pub(super) fn segment_icon(
+        cx: &Context<Self>,
+        id: impl Into<ElementId>,
+        icon_name: &str,
+        label: impl Into<SharedString>,
+        selected: bool,
+        enabled: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let base = row()
+            .id(id)
+            .h(px(34.))
+            .px_2()
+            .rounded_md()
+            .justify_center()
+            .text_size(px(12.))
+            .child(svg().path(format!("icons/{icon_name}.svg")).size(px(18.)).mr_1())
+            .child(label.into());
+        if enabled {
+            base.cursor_pointer()
+                .bg(rgb(if selected { 0x2b4028 } else { 0x222832 }))
+                .text_color(rgb(if selected { GREEN } else { TEXT }))
+                .hover(|d| d.bg(rgb(0x364250)).text_color(rgb(TEXT)))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    action(s, w, cx);
+                    cx.notify()
+                }))
+        } else {
+            base.bg(rgb(0x1c222a)).text_color(rgb(0x667382))
+        }
+    }
 }

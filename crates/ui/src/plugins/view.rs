@@ -61,6 +61,13 @@ impl Desktop {
         let groups = group_commands(&plugin);
         let grouped = !groups.is_empty();
 
+        if plugin.ui_presentation == rustcom_plugin_host::UiPresentation::EmbeddedWindow {
+            return self.embedded_plugin_view(plugin, window, cx);
+        }
+        if plugin.contributes.is_some() || plugin.ui.is_some() {
+            return self.schema_plugin_view(plugin, window, cx);
+        }
+
         let header = col()
             .gap_1()
             .child(
@@ -446,7 +453,7 @@ impl Desktop {
         )
     }
 
-    fn command_eligible(&self, plugin: &Plugin, command: &Command) -> bool {
+    pub(super) fn command_eligible(&self, plugin: &Plugin, command: &Command) -> bool {
         let info = self.plugin_port_info(plugin);
         !self.plugins.busy
             && !self.plugins.running_for(&plugin.id)
@@ -495,7 +502,7 @@ impl Desktop {
             )
     }
 
-    fn form_command(&self, plugin: &Plugin, command: &Command, cx: &Context<Self>) -> Div {
+    pub(super) fn form_command(&self, plugin: &Plugin, command: &Command, cx: &Context<Self>) -> Div {
         let eligible = self.command_eligible(plugin, command);
         let plugin_id = plugin.id.clone();
         let command_id = command.id.clone();
@@ -555,7 +562,7 @@ impl Desktop {
             )
     }
 
-    fn render_field(
+    pub(super) fn render_field(
         &self,
         plugin: &Plugin,
         command: &Command,
@@ -777,7 +784,7 @@ impl Desktop {
         card
     }
 
-    fn confirm_panel(&self, pending: &PendingConfirm, cx: &Context<Self>) -> Div {
+    pub(super) fn confirm_panel(&self, pending: &PendingConfirm, cx: &Context<Self>) -> Div {
         let mut card = col()
             .gap_2()
             .p_4()

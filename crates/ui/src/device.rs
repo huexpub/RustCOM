@@ -4,8 +4,6 @@ use super::*;
 use rustcom_analysis::device::{TextMatcher, Watcher};
 use rustcom_plugin_host::Plugin;
 
-pub(super) const MAX_VISIBLE_MATCHES: usize = 4;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Association {
     pub(super) plugin: String,
@@ -17,8 +15,22 @@ struct Tracked {
     plugin: String,
     title: String,
     matcher: Option<TextMatcher>,
+    hex: Vec<Vec<u8>>,
     usb: Vec<(u16, Option<u16>)>,
     evidence: Option<String>,
+}
+
+fn decode_hex_pattern(value: &str) -> Option<Vec<u8>> {
+    let compact: String = value.split_whitespace().collect();
+    if compact.is_empty() || compact.len() > 128 || compact.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(compact.len() / 2);
+    for pair in compact.as_bytes().chunks_exact(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    Some(bytes)
 }
 
 #[derive(Default)]
@@ -27,8 +39,9 @@ pub(super) struct DeviceTracker {
     connection: Option<(String, u64)>,
     detectors: Vec<Tracked>,
     watcher: Watcher,
+    byte_window: Vec<u8>,
     pub(super) associations: Vec<Association>,
-    pub(super) hidden: bool,
+    newly_detected: Vec<String>,
 }
 
 impl DeviceTracker {
@@ -37,11 +50,14 @@ impl DeviceTracker {
             if self.loaded_epoch.is_some()
                 || !self.detectors.is_empty()
                 || !self.associations.is_empty()
+                || !self.newly_detected.is_empty()
             {
                 self.loaded_epoch = None;
                 self.detectors.clear();
                 self.associations.clear();
+                self.newly_detected.clear();
                 self.watcher.reset();
+                self.byte_window.clear();
                 return true;
             }
             return false;
@@ -52,8 +68,9 @@ impl DeviceTracker {
         self.loaded_epoch = Some(epoch);
         self.detectors.clear();
         self.associations.clear();
+        self.newly_detected.clear();
         self.watcher.reset();
-        self.hidden = false;
+        self.byte_window.clear();
         for plugin in entries.iter().filter(|plugin| plugin.enabled) {
             let Some(detection) = plugin
                 .serial_extensions
@@ -70,6 +87,11 @@ impl DeviceTracker {
                 };
                 Some(matcher)
             };
+            let hex = detection
+                .rx_hex_patterns
+                .iter()
+                .filter_map(|pattern| decode_hex_pattern(pattern))
+                .collect();
             let usb = detection
                 .usb
                 .iter()
@@ -86,6 +108,7 @@ impl DeviceTracker {
                 plugin: plugin.id.clone(),
                 title: detection.title.clone(),
                 matcher,
+                hex,
                 usb,
                 evidence: None,
             });
@@ -107,6 +130,7 @@ impl DeviceTracker {
         }
         self.connection = connection.map(|(port, generation)| (port.to_owned(), generation));
         self.watcher.reset();
+        self.byte_window.clear();
         for detector in &mut self.detectors {
             if let Some(matcher) = &mut detector.matcher {
                 matcher.reset();
@@ -114,7 +138,7 @@ impl DeviceTracker {
             detector.evidence = None;
         }
         self.associations.clear();
-        self.hidden = false;
+        self.newly_detected.clear();
         true
     }
 
@@ -135,6 +159,7 @@ impl DeviceTracker {
                 continue;
             }
             detector.evidence = Some(format!("USB {vid:04X}:{pid:04X}"));
+            self.newly_detected.push(detector.plugin.clone());
             changed = true;
         }
         if changed {
@@ -147,10 +172,11 @@ impl DeviceTracker {
         if self.connection.is_none()
             || !self.detectors.iter().any(|detector| {
                 detector.evidence.is_none()
-                    && detector
+                    && (detector
                         .matcher
                         .as_ref()
                         .is_some_and(|matcher| !matcher.matched())
+                        || !detector.hex.is_empty())
             })
         {
             return false;
@@ -158,8 +184,13 @@ impl DeviceTracker {
         let mut changed = false;
         {
             let Self {
-                watcher, detectors, ..
+                watcher,
+                detectors,
+                byte_window,
+                newly_detected,
+                ..
             } = self;
+            byte_window.extend_from_slice(bytes);
             let window = watcher.feed(bytes, ansi);
             for detector in detectors {
                 if detector.evidence.is_some() {
@@ -169,8 +200,26 @@ impl DeviceTracker {
                     && matcher.feed(window)
                 {
                     detector.evidence = Some("RX 日志特征".into());
+                    newly_detected.push(detector.plugin.clone());
+                    changed = true;
+                    continue;
+                }
+                if detector.hex.iter().any(|pattern| {
+                    !pattern.is_empty()
+                        && byte_window.len() >= pattern.len()
+                        && byte_window
+                            .windows(pattern.len())
+                            .any(|window| window == pattern.as_slice())
+                }) {
+                    detector.evidence = Some("RX 字节特征".into());
+                    newly_detected.push(detector.plugin.clone());
                     changed = true;
                 }
+            }
+            const MAX_BYTE_WINDOW: usize = 4096;
+            if byte_window.len() > MAX_BYTE_WINDOW {
+                let drop = byte_window.len() - MAX_BYTE_WINDOW;
+                byte_window.drain(..drop);
             }
         }
         if changed {
@@ -182,6 +231,7 @@ impl DeviceTracker {
     /// A skipped range may contain an arbitrary time gap; never join text across it.
     pub(super) fn window_gap(&mut self) {
         self.watcher.reset();
+        self.byte_window.clear();
     }
 
     fn rebuild_associations(&mut self) {
@@ -198,10 +248,9 @@ impl DeviceTracker {
             .collect();
     }
 
-    pub(super) fn toggle_hidden(&mut self) {
-        if !self.associations.is_empty() {
-            self.hidden = !self.hidden;
-        }
+    /// Return which plugins became associated since the previous call, in match order.
+    pub(super) fn take_newly_detected(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.newly_detected)
     }
 }
 
@@ -223,6 +272,7 @@ mod tests {
             capabilities: vec![],
             tab: id.into(),
             groups: vec![],
+            ui_presentation: rustcom_plugin_host::UiPresentation::Schema,
             serial_extensions: Some(SerialExtensions {
                 version: 2,
                 panels: vec![],
@@ -230,17 +280,21 @@ mod tests {
                     id: "status".into(),
                     command: "status".into(),
                     effect: SerialEffect::Control,
+                    icon: None,
                 }],
                 toolbar: vec![],
                 floating: vec!["status".into()],
                 detection: Some(detection),
             }),
+            contributes: None,
+            ui: None,
         }
     }
     fn rule(title: &str, pattern: &str) -> SerialDetection {
         SerialDetection {
             title: title.into(),
             rx_patterns: vec![pattern.into()],
+            rx_hex_patterns: vec![],
             usb: vec![],
         }
     }
@@ -260,17 +314,22 @@ mod tests {
         assert_eq!(tracker.associations.len(), 2);
         assert_eq!(tracker.associations[0].plugin, "a");
         assert_eq!(tracker.associations[1].title, "设备 B");
-        tracker.toggle_hidden();
-        assert!(tracker.hidden);
+        assert_eq!(
+            tracker.take_newly_detected(),
+            vec!["a".to_string(), "b".to_string()]
+        );
         // New traffic cannot match the same detector twice; associations are stable.
         assert!(!tracker.observe_rx(b"boot:a boot:b", true));
+        assert!(tracker.take_newly_detected().is_empty());
         assert_eq!(tracker.associations.len(), 2);
         // A reconnect revokes both the matches and the dismissed state.
         assert!(tracker.sync_connection(Some(("COM9", 8))));
-        assert!(tracker.associations.is_empty() && !tracker.hidden);
+        assert!(tracker.associations.is_empty());
+        assert!(tracker.take_newly_detected().is_empty());
         assert!(tracker.observe_rx(b"boot:a", true));
         assert_eq!(tracker.associations.len(), 1);
         assert_eq!(tracker.associations[0].plugin, "a");
+        assert_eq!(tracker.take_newly_detected(), vec!["a".to_string()]);
         assert!(!tracker.sync_connection(Some(("COM9", 8))));
         assert!(tracker.sync_connection(None));
         assert!(tracker.associations.is_empty());
@@ -332,5 +391,73 @@ mod tests {
         assert!(tracker.associations.is_empty());
         assert!(tracker.observe_rx(b"32mESP-ROM:esp32s3", true));
         assert_eq!(tracker.associations.len(), 2);
+    }
+
+    #[test]
+    fn hex_rx_patterns_match_across_chunks_and_require_reset_after_gap() {
+        let detection = SerialDetection {
+            title: "xMbus".into(),
+            rx_patterns: vec![],
+            rx_hex_patterns: vec!["FE A5".into()],
+            usb: vec![],
+        };
+        let plugins = vec![plugin("xmbus", true, detection)];
+        let mut tracker = DeviceTracker::default();
+        tracker.sync_catalog(&plugins, false, 1);
+        tracker.sync_connection(Some(("COM4", 1)));
+        assert!(!tracker.observe_rx(&[0x00, 0xFE], true));
+        assert!(tracker.observe_rx(&[0xA5, 0x03], true));
+        assert_eq!(tracker.associations.len(), 1);
+        assert_eq!(tracker.associations[0].evidence, "RX 字节特征");
+        // Disconnect clears the rolling byte window.
+        assert!(tracker.sync_connection(Some(("COM4", 2))));
+        assert!(tracker.associations.is_empty());
+        assert!(!tracker.observe_rx(&[0xFE], true));
+        tracker.window_gap();
+        assert!(!tracker.observe_rx(&[0xA5], true));
+        assert!(tracker.associations.is_empty());
+    }
+
+    #[test]
+    fn hex_rx_pattern_matches_start_of_oversized_chunk() {
+        let detection = SerialDetection {
+            title: "xMbus".into(),
+            rx_patterns: vec![],
+            rx_hex_patterns: vec!["FE A5".into()],
+            usb: vec![],
+        };
+        let plugins = vec![plugin("xmbus", true, detection)];
+        let mut tracker = DeviceTracker::default();
+        tracker.sync_catalog(&plugins, false, 1);
+        tracker.sync_connection(Some(("COM4", 1)));
+        let mut chunk = vec![0u8; 6 * 1024];
+        chunk[0] = 0xFE;
+        chunk[1] = 0xA5;
+        assert!(tracker.observe_rx(&chunk, true));
+        assert_eq!(tracker.associations.len(), 1);
+    }
+
+    #[test]
+    fn detection_notifications_are_drained_once_and_cleared_on_disconnect() {
+        let detection = SerialDetection {
+            title: "xMbus".into(),
+            rx_patterns: vec![],
+            rx_hex_patterns: vec!["FE A5".into()],
+            usb: vec![],
+        };
+        let plugins = vec![plugin("xmbus", true, detection)];
+        let mut tracker = DeviceTracker::default();
+        tracker.sync_catalog(&plugins, false, 1);
+        tracker.sync_connection(Some(("COM4", 1)));
+        assert!(!tracker.observe_rx(&[0xFE], true));
+        assert!(tracker.take_newly_detected().is_empty());
+        assert!(tracker.observe_rx(&[0xA5], true));
+        assert_eq!(tracker.associations.len(), 1);
+        assert_eq!(tracker.take_newly_detected(), vec!["xmbus".to_string()]);
+        assert!(!tracker.observe_rx(&[0xFE, 0xA5], true));
+        assert!(tracker.take_newly_detected().is_empty());
+        assert!(tracker.sync_connection(None));
+        assert!(tracker.associations.is_empty());
+        assert!(tracker.take_newly_detected().is_empty());
     }
 }

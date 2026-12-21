@@ -190,7 +190,6 @@ impl Desktop {
         self.clear_log();
         self.events = events;
         self.rebuild_blocks();
-        self.hex_scroll.reset(self.events.len());
         self.refresh_colors();
         if self.follow {
             self.hex_scroll.scroll_to_end();

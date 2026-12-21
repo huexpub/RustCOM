@@ -25,6 +25,7 @@ impl Tool {
     }
 }
 struct Notice {
+    id: u64,
     source: &'static str,
     at: Duration,
     text: String,
@@ -32,11 +33,90 @@ struct Notice {
     anchor: Option<(u64, u64)>,
 }
 struct Outage {
+    id: u64,
+    unread: bool,
     since: Instant,
     port: String,
     last_error: String,
     anchor: Option<(u64, u64)>,
 }
+struct NoticeBubble {
+    id: u64,
+    until: Instant,
+    text: String,
+}
+
+#[derive(Default)]
+struct NoticeCenter {
+    entries: VecDeque<Notice>,
+    next_id: u64,
+    bubble: Option<NoticeBubble>,
+}
+
+impl NoticeCenter {
+    fn allocate_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn push(
+        &mut self,
+        source: &'static str,
+        at: Duration,
+        text: String,
+        anchor: Option<(u64, u64)>,
+        show_bubble: bool,
+    ) {
+        let id = self.allocate_id();
+        if show_bubble {
+            self.show_bubble(id, text.clone());
+        }
+        self.entries.push_front(Notice {
+            id,
+            source,
+            at,
+            text,
+            unread: true,
+            anchor,
+        });
+        self.entries.truncate(100);
+    }
+
+    fn show_bubble(&mut self, id: u64, text: String) {
+        self.bubble = Some(NoticeBubble {
+            id,
+            until: Instant::now() + Duration::from_secs(3),
+            text,
+        });
+    }
+
+    fn mark_read(&mut self, id: u64) {
+        if let Some(notice) = self.entries.iter_mut().find(|notice| notice.id == id) {
+            notice.unread = false;
+        }
+        if self.bubble.as_ref().is_some_and(|bubble| bubble.id == id) {
+            self.bubble = None;
+        }
+    }
+
+    fn unread_count(&self) -> usize {
+        self.entries.iter().filter(|notice| notice.unread).count()
+    }
+
+    fn expire_bubble(&mut self, now: Instant) -> bool {
+        if self
+            .bubble
+            .as_ref()
+            .is_some_and(|bubble| now >= bubble.until)
+        {
+            self.bubble = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct Resize;
 impl Render for Resize {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -48,11 +128,11 @@ pub(super) struct Inspector {
     pub(super) hidden: bool,
     width: Pixels,
     started: Instant,
-    notices: VecDeque<Notice>,
+    notices: NoticeCenter,
     outage: Option<Outage>,
-    toast: Option<(Instant, String)>,
     pub(super) capture: u64,
     pub(super) port: String,
+    pending_terminal_extensions: bool,
     marks: Bookmarks,
     edit: Option<u64>,
     note: Entity<InputState>,
@@ -64,26 +144,51 @@ impl Inspector {
             hidden: false,
             width: px(320.),
             started: Instant::now(),
-            notices: VecDeque::new(),
+            notices: NoticeCenter::default(),
             outage: None,
-            toast: None,
             capture: 0,
             port: String::new(),
+            pending_terminal_extensions: false,
             marks: Bookmarks::default(),
             edit: None,
             note: cx.new(|cx| InputState::new(window, cx).placeholder("输入书签备注")),
         }
     }
-    fn read(&mut self) {
-        for n in &mut self.notices {
-            n.unread = false;
+    fn mark_notice_read(&mut self, id: u64) {
+        self.notices.mark_read(id);
+        if let Some(outage) = self.outage.as_mut().filter(|outage| outage.id == id) {
+            outage.unread = false;
         }
     }
-    fn toast(&mut self, text: String) {
-        self.toast = Some((Instant::now() + Duration::from_secs(3), text));
+
+    fn unread_count(&self) -> usize {
+        self.notices.unread_count()
+            + usize::from(self.outage.as_ref().is_some_and(|outage| outage.unread))
     }
 }
 impl Desktop {
+    /// Reveal the right-side extension tool when detection activates an extension.
+    /// If detection happens while another page is open, defer the reveal until the
+    /// serial page becomes active so embedded plugin windows keep their geometry.
+    pub(crate) fn auto_open_extensions(&mut self) {
+        self.inspector.open.insert(Page::Terminal, Tool::Extensions);
+        if self.page == Page::Terminal {
+            self.inspector.hidden = false;
+            self.inspector.pending_terminal_extensions = false;
+        } else {
+            self.inspector.pending_terminal_extensions = true;
+        }
+    }
+
+    pub(super) fn reveal_pending_extensions(&mut self) {
+        if !self.inspector.pending_terminal_extensions {
+            return;
+        }
+        self.inspector.pending_terminal_extensions = false;
+        self.inspector.open.insert(Page::Terminal, Tool::Extensions);
+        self.inspector.hidden = false;
+    }
+
     fn show_tool(&mut self, tool: Tool) {
         if self.inspector.open.get(&self.page) == Some(&tool) {
             self.inspector.open.remove(&self.page);
@@ -91,8 +196,7 @@ impl Desktop {
         }
         self.inspector.open.insert(self.page.clone(), tool);
         if tool == Tool::Notices {
-            self.inspector.read();
-            self.inspector.toast = None;
+            self.inspector.notices.bubble = None;
         }
     }
     pub(super) fn notify_event(
@@ -102,38 +206,17 @@ impl Desktop {
         anchor: Option<(u64, u64)>,
     ) {
         let i = &mut self.inspector;
-        let unread = i.hidden || i.open.get(&self.page) != Some(&Tool::Notices);
-        if unread {
-            i.toast(text.clone());
-        }
-        i.notices.push_front(Notice {
-            source,
-            at: i.started.elapsed(),
-            text,
-            unread,
-            anchor,
-        });
-        i.notices.truncate(100);
+        let show_bubble = i.hidden || i.open.get(&self.page) != Some(&Tool::Notices);
+        i.notices
+            .push(source, i.started.elapsed(), text, anchor, show_bubble);
     }
     pub(super) fn tick_feedback(&mut self, cx: &mut Context<Self>) {
-        if !self.inspector.hidden
-            && self.inspector.open.get(&self.page) == Some(&Tool::Notices)
-            && self.inspector.notices.iter().any(|n| n.unread)
-        {
-            self.inspector.read();
-            cx.notify();
-        }
         if !self.message.is_empty() {
-            self.inspector.toast(std::mem::take(&mut self.message));
+            let text = std::mem::take(&mut self.message);
+            self.notify_event("系统", text, None);
             cx.notify();
         }
-        if self
-            .inspector
-            .toast
-            .as_ref()
-            .is_some_and(|(until, _)| Instant::now() >= *until)
-        {
-            self.inspector.toast = None;
+        if self.inspector.notices.expire_bubble(Instant::now()) {
             cx.notify();
         }
     }
@@ -158,13 +241,20 @@ impl Desktop {
                 if let Some(outage) = &mut self.inspector.outage {
                     outage.last_error = error;
                 } else if self.config.port != uart::DEMO && self.terminal_connected_once {
+                    let id = self.inspector.notices.allocate_id();
                     self.inspector.outage = Some(Outage {
+                        id,
+                        unread: true,
                         port: port.clone(),
                         since: Instant::now(),
                         last_error: error,
                         anchor: self.live_anchor(),
                     });
-                    self.inspector.toast(format!("{port} 已断开，正在自动重连"));
+                    if self.inspector.open.get(&self.page) != Some(&Tool::Notices) {
+                        self.inspector
+                            .notices
+                            .show_bubble(id, format!("{port} 已断开，正在自动重连"));
+                    }
                 } else {
                     self.notify_event("串口", format!("{port} 连接失败 · {error}"), None);
                 }
@@ -174,7 +264,7 @@ impl Desktop {
     }
     pub(super) fn finish_outage(&mut self, result: &str) {
         if let Some(o) = self.inspector.outage.take() {
-            self.inspector.toast = None;
+            self.inspector.notices.mark_read(o.id);
             self.notify_event(
                 "串口",
                 format!(
@@ -187,22 +277,64 @@ impl Desktop {
             );
         }
     }
-    pub(super) fn marked_hex(&self, seq: u64, encoded: String) -> StyledText {
+    pub(super) fn marked_hex(&self, block: &uart::Block, encoded: String) -> StyledText {
         let mut ranges = Vec::<std::ops::Range<usize>>::new();
         if self.binary {
-            for m in
-                self.inspector.marks.iter().filter(|m| {
-                    m.capture == self.inspector.capture && m.seq <= seq && seq <= m.end.seq
-                })
+            let block_start = (block.seq, 0usize);
+            let block_len = block.bytes.len();
+            let mut lens: Vec<(u64, usize)> = Vec::new();
+            if let Ok(first) = self.events.binary_search_by_key(&block.seq, |e| e.seq) {
+                for event in self.events.range(first..) {
+                    if event.seq > block.last_seq() {
+                        break;
+                    }
+                    lens.push((event.seq, event.bytes.len()));
+                }
+            }
+            let last_len = lens.last().map_or(0, |&(_, len)| len);
+            let block_end = (block.last_seq(), last_len);
+            let offset_in_block = |seq: u64, offset: usize| -> Option<usize> {
+                let mut total = 0usize;
+                for &(event_seq, event_len) in &lens {
+                    if event_seq == seq {
+                        return Some(total + offset.min(event_len));
+                    }
+                    total += event_len;
+                }
+                None
+            };
+            for mark in self
+                .inspector
+                .marks
+                .iter()
+                .filter(|mark| mark.capture == self.inspector.capture)
             {
-                let start = if seq == m.seq { m.offset * 3 } else { 0 };
-                let end = if seq == m.end.seq {
-                    m.end.offset * 3 - 1
+                let start_pos = (mark.seq, mark.offset);
+                let end_pos = (mark.end.seq, mark.end.offset);
+                if start_pos >= block_end || block_start >= end_pos {
+                    continue;
+                }
+                let start = if start_pos <= block_start {
+                    0
+                } else if let Some(offset) = offset_in_block(mark.seq, mark.offset) {
+                    offset.min(block_len)
                 } else {
-                    encoded.len()
+                    continue;
                 };
-                if start < end && end <= encoded.len() {
-                    ranges.push(start..end);
+                let end = if end_pos >= block_end {
+                    block_len
+                } else if let Some(offset) = offset_in_block(mark.end.seq, mark.end.offset) {
+                    offset.min(block_len)
+                } else {
+                    block_len
+                };
+                if start >= end {
+                    continue;
+                }
+                let start_char = start * 3;
+                let end_char = (end * 3 - 1).min(encoded.len());
+                if start_char < end_char && end_char <= encoded.len() {
+                    ranges.push(start_char..end_char);
                 }
             }
         }
@@ -230,19 +362,20 @@ impl Desktop {
     }
     pub(super) fn add_mark(&mut self, seq: u64, offset: usize, len: usize) {
         let i = &mut self.inspector;
-        match i
+        let text = match i
             .marks
             .add(i.capture, &i.port, &self.events, seq, offset, len)
         {
-            Ok(_) => i.toast("已添加书签，可在右栏查看".into()),
-            Err(e) => i.toast(e),
-        }
+            Ok(_) => "已添加书签，可在右栏查看".into(),
+            Err(e) => e,
+        };
+        self.notify_event("书签", text, None);
     }
     fn locate(&mut self, capture: u64, seq: u64, cx: &mut Context<Self>) {
-        let Ok(index) = self.events.binary_search_by_key(&seq, |e| e.seq) else {
+        if self.events.binary_search_by_key(&seq, |e| e.seq).is_err() {
             self.message = "原始记录已移出缓存".into();
             return;
-        };
+        }
         if capture != self.inspector.capture {
             self.message = "原始采集已结束".into();
             return;
@@ -252,10 +385,15 @@ impl Desktop {
         }
         self.follow = false;
         self.binary = true;
-        if !self.hex_rows.0.contains(&(seq, 0)) {
-            self.toggle_detail(seq, 0);
+        let Some(block_index) = self.find_block_index(seq) else {
+            self.message = "原始记录已移出缓存".into();
+            return;
+        };
+        let block_seq = self.blocks.blocks()[block_index].seq;
+        if !self.hex_rows.0.contains(&(block_seq, 0)) {
+            self.toggle_detail(block_seq, 0);
         }
-        self.hex_scroll.scroll_to_reveal_item(index);
+        self.hex_scroll.scroll_to_reveal_item(block_index);
     }
     fn jump_button(&self, capture: u64, seq: u64, cx: &Context<Self>) -> Stateful<Div> {
         let live = capture == self.inspector.capture
@@ -281,13 +419,24 @@ impl Desktop {
                     "清空",
                     false,
                     true,
-                    |s, _, _| s.inspector.notices.clear(),
+                    |s, _, _| {
+                        s.inspector.notices.entries.clear();
+                        s.inspector.notices.bubble = None;
+                    },
                 )),
         );
         if let Some(o) = &i.outage {
             let attempts = self.retry.as_ref().map_or(0, |r| r.attempts);
+            let id = o.id;
             list = list.child(
                 card()
+                    .id(("notice", id))
+                    .cursor_pointer()
+                    .when(o.unread, |d| d.border_l_2().border_color(rgb(BLUE)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.inspector.mark_notice_read(id);
+                        cx.notify();
+                    }))
                     .child(format!("{} 正在重连 · 已尝试 {attempts} 次", o.port))
                     .child(muted(o.last_error.clone()))
                     .child(Self::button(
@@ -298,21 +447,38 @@ impl Desktop {
                         |s, _, _| s.toggle(),
                     )),
             );
-        } else if i.notices.is_empty() {
+        } else if i.notices.entries.is_empty() {
             list = list.child(muted("暂无通知"));
         }
-        for (index, n) in i.notices.iter().enumerate() {
+        for n in &i.notices.entries {
+            let id = n.id;
             let t = n.at.as_secs();
             list = list.child(
                 card()
-                    .id(("notice", index))
-                    .child(muted(format!(
-                        "{}    {:02}:{:02}:{:02}",
-                        n.source,
-                        t / 3600,
-                        t / 60 % 60,
-                        t % 60
-                    )))
+                    .id(("notice", id))
+                    .cursor_pointer()
+                    .when(n.unread, |d| d.border_l_2().border_color(rgb(BLUE)))
+                    .hover(|d| d.bg(rgb(0x222832)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.inspector.mark_notice_read(id);
+                        cx.notify();
+                    }))
+                    .child(
+                        row()
+                            .child(muted(format!(
+                                "{}    {:02}:{:02}:{:02}",
+                                n.source,
+                                t / 3600,
+                                t / 60 % 60,
+                                t % 60
+                            )))
+                            .child(div().flex_1())
+                            .when(n.unread, |d| {
+                                d.child(
+                                    div().text_size(px(11.)).text_color(rgb(BLUE)).child("未读"),
+                                )
+                            }),
+                    )
                     .child(n.text.clone())
                     .when_some(n.anchor, |d, (capture, seq)| {
                         d.child(self.jump_button(capture, seq, cx))
@@ -552,6 +718,35 @@ fn card() -> Div {
 }
 
 impl Desktop {
+    /// Width in logical pixels occupied by an open inspector pane for `page`.
+    /// An overlay pane still covers the same strip on the right of `middle`, so
+    /// embedded plugin windows reserve it either way.
+    pub(super) fn inspector_pane_width(&self, page: &Page, viewport: Pixels) -> Pixels {
+        let has_ext =
+            self.page == Page::Terminal && !self.archive.replaying() && self.has_extensions();
+        let open = self
+            .inspector
+            .open
+            .get(page)
+            .copied()
+            .filter(|t| !self.inspector.hidden && (*t != Tool::Extensions || has_ext));
+        if open.is_none() {
+            return px(0.);
+        }
+        let reserve = if self.page == Page::Terminal && self.panel != SerialPanel::Expanded {
+            px(810.)
+        } else {
+            px(1060.)
+        };
+        let overlay = viewport < reserve + px(280.);
+        let limit = if overlay {
+            px(520.)
+        } else {
+            (viewport - reserve).min(px(520.))
+        };
+        self.inspector.width.min(limit).max(px(0.))
+    }
+
     pub(super) fn with_inspector(&self, middle: Div, window: &Window, cx: &Context<Self>) -> Div {
         let i = &self.inspector;
         let has_ext =
@@ -561,8 +756,7 @@ impl Desktop {
             .get(&self.page)
             .copied()
             .filter(|t| !i.hidden && (*t != Tool::Extensions || has_ext));
-        let unread =
-            i.notices.iter().filter(|n| n.unread).count() + usize::from(i.outage.is_some());
+        let unread = i.unread_count();
         let mut rail = col()
             .id("inspector-rail")
             .overflow_y_scroll()
@@ -599,10 +793,42 @@ impl Desktop {
                     .rounded_md()
                     .cursor_pointer()
                     .when(active, |d| d.bg(rgb(0x2b4028)))
+                    .when(
+                        tool == Tool::Notices && !active && i.notices.bubble.is_some(),
+                        |d| d.bg(rgb(0x25313a)),
+                    )
                     .hover(|d| d.bg(rgb(LINE)))
-                    .child(icon(image).text_color(rgb(if active { GREEN } else { TEXT })))
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(38.))
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(image).text_color(rgb(if active { GREEN } else { TEXT })))
+                            .when(tool == Tool::Notices && badge > 0, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(-5.))
+                                        .right_0()
+                                        .min_w(px(16.))
+                                        .h(px(16.))
+                                        .px_1()
+                                        .rounded_full()
+                                        .bg(rgb(0x2b4028))
+                                        .text_color(rgb(GREEN))
+                                        .text_size(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(badge.to_string()),
+                                )
+                            }),
+                    )
                     .child(muted(tool.title()))
-                    .when(badge > 0, |d| {
+                    .when(tool != Tool::Notices && badge > 0, |d| {
                         d.child(muted(badge.to_string()).text_color(rgb(GREEN)))
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -684,32 +910,54 @@ impl Desktop {
                 );
             content = content.child(pane);
         }
-        if let Some((_, text)) = &i.toast {
-            content = content.child(
-                row()
-                    .id("feedback")
-                    .absolute()
-                    .bottom(px(14.))
-                    .right(px(14.))
-                    .occlude()
-                    .shadow_lg()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(0x25313a))
-                    .max_w(px(440.))
-                    .px_3()
-                    .py_2()
-                    .child(div().min_w_0().child(text.clone()))
-                    .child(Self::segment(
-                        cx,
-                        "dismiss",
-                        "×",
-                        false,
-                        true,
-                        |s, _, _| s.inspector.toast = None,
-                    )),
-            );
+        if let Some(bubble) = &i.notices.bubble {
+            let id = bubble.id;
+            // Native plugin child windows cover the host's GPUI content. Keep the
+            // badge visible there and draw the bubble whenever host space is available.
+            let native_plugin = matches!(&self.page, Page::Plugin(id) if self.plugins.embedded_windows.contains_key(id));
+            if !native_plugin || open.is_some() {
+                content = content.child(
+                    row()
+                        .id("feedback")
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(8.))
+                        .occlude()
+                        .shadow_lg()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(0x25313a))
+                        .max_w(if native_plugin {
+                            i.width.min(limit) - px(16.)
+                        } else {
+                            px(320.)
+                        })
+                        .px_3()
+                        .py_2()
+                        .child(icon("bell").text_color(rgb(BLUE)).flex_shrink_0())
+                        .child(
+                            div()
+                                .id("view-notice-bubble")
+                                .min_w_0()
+                                .cursor_pointer()
+                                .child(bubble.text.clone())
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.inspector.mark_notice_read(id);
+                                    s.inspector.open.insert(s.page.clone(), Tool::Notices);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(Self::segment(
+                            cx,
+                            "dismiss",
+                            "×",
+                            false,
+                            true,
+                            |s, _, _| s.inspector.notices.bubble = None,
+                        )),
+                );
+            }
         }
         div()
             .flex()
@@ -721,9 +969,51 @@ impl Desktop {
 }
 
 #[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn dismissing_or_expiring_a_bubble_preserves_unread_notices() {
+        let mut notices = NoticeCenter::default();
+        notices.push("串口", Duration::ZERO, "first".into(), None, true);
+        let first = notices.entries.front().unwrap().id;
+        notices.push("系统", Duration::ZERO, "second".into(), None, true);
+        let second = notices.entries.front().unwrap().id;
+        assert_eq!(notices.unread_count(), 2);
+        assert!(notices.expire_bubble(Instant::now() + Duration::from_secs(4)));
+        assert_eq!(notices.unread_count(), 2);
+        notices.mark_read(first);
+        assert_eq!(notices.unread_count(), 1);
+        notices.mark_read(first);
+        assert_eq!(notices.unread_count(), 1);
+        notices.mark_read(second);
+        assert_eq!(notices.unread_count(), 0);
+    }
+
+    #[core::prelude::v1::test]
+    fn ids_survive_new_entries_and_the_history_is_bounded() {
+        let mut notices = NoticeCenter::default();
+        notices.push("系统", Duration::ZERO, "first".into(), None, false);
+        let first = notices.entries.front().unwrap().id;
+        for index in 0..100 {
+            notices.push("系统", Duration::ZERO, index.to_string(), None, false);
+        }
+        assert_eq!(notices.entries.len(), 100);
+        assert_eq!(notices.unread_count(), 100);
+        notices.mark_read(first);
+        assert_eq!(notices.unread_count(), 100);
+        assert!(notices.bubble.is_none());
+    }
+}
+
+#[cfg(test)]
 impl Desktop {
     pub(super) fn smoke_open_extensions(&mut self) {
         self.show_tool(Tool::Extensions);
+    }
+    pub(super) fn smoke_extensions_open(&self) -> bool {
+        !self.inspector.hidden
+            && self.inspector.open.get(&Page::Terminal) == Some(&Tool::Extensions)
     }
     pub(super) fn smoke_find(&mut self) {
         self.show_tool(Tool::Find);
@@ -741,21 +1031,25 @@ impl Desktop {
         self.show_tool(Tool::Marks);
     }
     pub(super) fn smoke_notices(&mut self) {
-        let previous = self.inspector.notices.len();
+        let previous = self.inspector.notices.entries.len();
         let port = self.config.port.clone();
         self.config.port = "TEST".into();
         self.status = Status::Failed("unplugged".into());
         self.connection_feedback(&Status::Connected);
         self.connection_feedback(&Status::Opening);
         assert!(self.inspector.outage.is_some());
-        assert_eq!(self.inspector.notices.len(), previous);
+        assert_eq!(self.inspector.notices.entries.len(), previous);
         self.config.port = port;
         self.status = Status::Connected;
         self.connection_feedback(&Status::Opening);
         assert!(self.inspector.outage.is_none());
-        assert_eq!(self.inspector.notices.len(), previous + 1);
+        assert_eq!(self.inspector.notices.entries.len(), previous + 1);
+        let id = self.inspector.notices.entries.front().unwrap().id;
+        let count = self.inspector.unread_count();
         self.show_tool(Tool::Notices);
-        assert!(self.inspector.notices.iter().all(|n| !n.unread));
+        assert_eq!(self.inspector.unread_count(), count);
+        self.inspector.mark_notice_read(id);
+        assert_eq!(self.inspector.unread_count(), count - 1);
     }
     pub(super) fn smoke_snapshot(&mut self, cx: &mut Context<Self>) {
         let mark = self.inspector.marks.iter().next().unwrap();

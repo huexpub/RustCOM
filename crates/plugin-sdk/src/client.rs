@@ -1,7 +1,9 @@
 //! Protocol v6 client state machine on top of a raw line transport.
 use crate::error::Error;
 use crate::transport::{LineTransport, StdioTransport, Transport, TransportError};
-use rustcom_plugin_api::{MAX_EXCHANGE_MS, MAX_LINE, MAX_READ, Panel, Request, Response};
+use rustcom_plugin_api::{
+    MAX_EXCHANGE_MS, MAX_LINE, MAX_READ, Panel, Request, Response, UiDocument, UI_SCHEMA_VERSION,
+};
 
 /// Maximum raw bytes in either `tx` or `until` for an exchange.
 /// The host encodes both as HEX and rejects more than 8192 characters.
@@ -32,9 +34,26 @@ pub struct ControlLines {
     pub rts: bool,
 }
 
+/// Initialization request for a persistent runtime UI worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiInit {
+    pub id: u64,
+    pub session: u64,
+}
+
+/// One component event delivered by the host to a runtime UI worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiEvent {
+    pub id: u64,
+    pub component: String,
+    pub event: String,
+    pub value: String,
+}
+
 struct Active {
     id: u64,
     views: usize,
+    ui_updates: usize,
     finished: bool,
 }
 
@@ -148,12 +167,101 @@ impl<T: Transport> Client<T> {
                 self.active = Some(Active {
                     id,
                     views: 0,
+                    ui_updates: 0,
                     finished: false,
                 });
                 Ok(Invocation { id, command, input })
             }
             other => Err(unexpected("invoke", "invoke", &other)),
         }
+    }
+
+    /// v7: read the runtime UI initialization request and activate its ID.
+    pub fn ui_init(&mut self) -> Result<UiInit, Error> {
+        if self.active.as_ref().is_some_and(|active| !active.finished) {
+            return Err(Error::Protocol("an invocation is already active".into()));
+        }
+        match self.receive_message("ui_init")? {
+            Request::UiInit { id, session } => {
+                self.active = Some(Active {
+                    id,
+                    views: 0,
+                    ui_updates: 0,
+                    finished: false,
+                });
+                Ok(UiInit { id, session })
+            }
+            other => Err(unexpected("ui_init", "ui_init", &other)),
+        }
+    }
+
+    /// v7: read the next runtime UI component event and activate its request ID.
+    pub fn ui_event(&mut self) -> Result<UiEvent, Error> {
+        if self.active.as_ref().is_some_and(|active| !active.finished) {
+            return Err(Error::Protocol("an invocation is already active".into()));
+        }
+        match self.receive_message("ui_event")? {
+            Request::UiEvent {
+                id,
+                component,
+                event,
+                value,
+            } => {
+                self.active = Some(Active {
+                    id,
+                    views: 0,
+                    ui_updates: 0,
+                    finished: false,
+                });
+                Ok(UiEvent {
+                    id,
+                    component,
+                    event,
+                    value,
+                })
+            }
+            other => Err(unexpected("ui_event", "ui_event", &other)),
+        }
+    }
+
+    /// v7: register or replace the schema of one manifest-declared tab/sidebar id.
+    pub fn ui_update(
+        &mut self,
+        registration: impl Into<String>,
+        schema: UiDocument,
+    ) -> Result<(), Error> {
+        let id = self.active_id("ui_update")?;
+        if self.api < 7 {
+            return Err(Error::Protocol("ui_update requires API v7".into()));
+        }
+        if schema.version != UI_SCHEMA_VERSION {
+            return Err(Error::Protocol(format!(
+                "unsupported UI schema version {}",
+                schema.version
+            )));
+        }
+        let updates = self.active.as_ref().map_or(0, |active| active.ui_updates);
+        if updates >= MAX_VIEWS {
+            return Err(Error::Protocol(format!(
+                "UI update limit ({MAX_VIEWS}) exceeded for this invocation"
+            )));
+        }
+        let registration = registration.into();
+        if registration.trim().is_empty() {
+            return Err(Error::Protocol("UI registration id must not be empty".into()));
+        }
+        self.send_response(
+            &Response::UiUpdate {
+                id,
+                registration,
+                schema,
+            },
+            "ui_update",
+        )?;
+        if let Some(active) = self.active.as_mut() {
+            active.ui_updates += 1;
+        }
+        Ok(())
     }
 
     /// Write-only exchange (`until` is empty). Returns an error if the host
@@ -233,6 +341,31 @@ impl<T: Transport> Client<T> {
     /// v5 bounded streaming read. An empty host reply means timeout (`None`)
     /// and leaves the serial lease usable for later reads/exchanges.
     pub fn read(&mut self, max_bytes: usize, timeout_ms: u64) -> Result<Option<Vec<u8>>, Error> {
+        self.read_with_quiet(max_bytes, timeout_ms, None)
+    }
+
+    /// v5 streaming read with an inter-byte quiet window. The host aggregates
+    /// binary bytes until `quiet_ms` elapses after the latest byte.
+    pub fn read_quiet(
+        &mut self,
+        max_bytes: usize,
+        timeout_ms: u64,
+        quiet_ms: u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if !(1..=MAX_EXCHANGE_MS).contains(&quiet_ms) {
+            return Err(Error::Protocol(format!(
+                "read quiet_ms {quiet_ms} is outside 1..={MAX_EXCHANGE_MS}"
+            )));
+        }
+        self.read_with_quiet(max_bytes, timeout_ms, Some(quiet_ms))
+    }
+
+    fn read_with_quiet(
+        &mut self,
+        max_bytes: usize,
+        timeout_ms: u64,
+        quiet_ms: Option<u64>,
+    ) -> Result<Option<Vec<u8>>, Error> {
         let id = self.active_id("read")?;
         if !(1..=MAX_READ).contains(&max_bytes) {
             return Err(Error::Protocol(format!(
@@ -249,6 +382,7 @@ impl<T: Transport> Client<T> {
                 id,
                 max_bytes,
                 timeout_ms,
+                quiet_ms,
             },
             "read",
         )?;
@@ -511,5 +645,14 @@ fn request_kind(request: &Request) -> &'static str {
         Request::Configured { .. } => "configured",
         Request::Received { .. } => "received",
         Request::Invoke { .. } => "invoke",
+        Request::UiInit { .. } => "ui_init",
+        Request::UiWindowInit { .. } => "ui_window_init",
+        Request::UiRect { .. } => "ui_rect",
+        Request::UiVisible { .. } => "ui_visible",
+        Request::UiCommandResult { .. } => "ui_command_result",
+        Request::UiHostState { .. } => "ui_host_state",
+        Request::UiHostResult { .. } => "ui_host_result",
+        Request::UiPanel { .. } => "ui_panel",
+        Request::UiEvent { .. } => "ui_event",
     }
 }

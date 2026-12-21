@@ -59,7 +59,7 @@ impl Request {
 
 #[derive(Default)]
 pub(super) struct Extensions {
-    pub(super) pending: Option<Request>,
+    pub(super) active: Option<String>,
     running: Option<(Request, u64)>,
     values: BTreeMap<FieldKey, String>,
     pub(super) message: Option<String>,
@@ -72,6 +72,13 @@ fn title<'a>(plugin: &'a Plugin, action: &'a SerialAction) -> &'a str {
         .iter()
         .find(|command| command.id == action.command)
         .map_or(action.id.as_str(), |command| command.title.as_str())
+}
+
+fn has_content(ext: &SerialExtensions) -> bool {
+    !ext.actions.is_empty()
+        || !ext.panels.is_empty()
+        || !ext.toolbar.is_empty()
+        || !ext.floating.is_empty()
 }
 
 impl PluginPage {
@@ -187,11 +194,16 @@ impl Desktop {
         ports::same_port(&self.plugin_port_info(plugin).port, terminal)
     }
 
-    pub(crate) fn has_extensions(&self) -> bool {
+    fn extension_available(&self, id: &str) -> bool {
         self.plugins.extensions().any(|(plugin, ext)| {
-            self.extension_visible(plugin)
-                && (!ext.actions.is_empty() || !ext.panels.is_empty() || !ext.toolbar.is_empty())
+            plugin.id == id && self.extension_visible(plugin) && has_content(ext)
         })
+    }
+
+    pub(crate) fn has_extensions(&self) -> bool {
+        self.plugins
+            .extensions()
+            .any(|(plugin, ext)| self.extension_visible(plugin) && has_content(ext))
     }
 
     pub(crate) fn reset_extensions(&mut self) {
@@ -201,18 +213,9 @@ impl Desktop {
         self.plugins.extensions = Extensions::default();
     }
 
-    /// Clear only this plugin's extension state. Rebinding one plugin must not
-    /// cancel or erase a different plugin's action on another port.
+    /// Clear this plugin's per-connection extension state. Rebinding one plugin
+    /// must not cancel or erase a different plugin's action on another port.
     pub(crate) fn reset_extensions_for(&mut self, plugin: &str) {
-        if self
-            .plugins
-            .extensions
-            .pending
-            .as_ref()
-            .is_some_and(|request| request.plugin == plugin)
-        {
-            self.plugins.extensions.pending = None;
-        }
         if self
             .plugins
             .extensions
@@ -235,39 +238,6 @@ impl Desktop {
             .map(|access| access.generation())
     }
 
-    fn grant_extension(
-        &mut self,
-        plugin: &str,
-        effect: SerialEffect,
-        grant: bool,
-        generation: u64,
-        epoch: u64,
-    ) {
-        self.bind_plugins();
-        if self.extension_generation(plugin) != Some(generation) || self.plugins.load_epoch != epoch
-        {
-            return;
-        }
-        let page = &mut self.plugins;
-        if !grant {
-            let affected = |r: &Request| r.plugin == plugin && r.effect() == effect;
-            if page.extensions.pending.as_ref().is_some_and(affected) {
-                page.extensions.pending = None;
-            }
-            if page
-                .extensions
-                .running
-                .as_ref()
-                .is_some_and(|(r, _)| affected(r))
-            {
-                page.cancel_running();
-            }
-        }
-        if let Some(host) = &mut page.host {
-            page.extensions.message = host.set_serial_grant(plugin, effect, grant).err();
-        }
-    }
-
     fn extension_ready(&self, request: &Request) -> bool {
         let page = &self.plugins;
         if self.extension_generation(&request.plugin) != Some(request.generation)
@@ -275,10 +245,6 @@ impl Desktop {
             || page.busy
             || page.running_for(&request.plugin)
             || page.pending_confirm.is_some()
-            || !page
-                .host
-                .as_ref()
-                .is_some_and(|h| h.serial_granted(&request.plugin, request.effect()))
         {
             return false;
         }
@@ -310,36 +276,61 @@ impl Desktop {
         })
     }
 
-    fn request_extension(&mut self, request: Request) {
+    /// Execute an extension action directly in the current serial context. The host
+    /// still validates the negotiated descriptor, session generation and command
+    /// permissions; the per-connection grant is established by this explicit click.
+    fn invoke_extension(&mut self, request: Request) {
         self.bind_plugins();
-        if self.plugins.extensions.pending.is_none() && self.extension_ready(&request) {
-            self.plugins.extensions.message = None;
-            self.plugins.extensions.pending = Some(request);
-        }
-    }
-
-    fn confirm_extension(&mut self, request: &Request) {
-        self.bind_plugins();
-        if self.plugins.extensions.pending.as_ref() != Some(request) {
-            return;
-        }
-        self.plugins.extensions.pending = None;
-        if !self.extension_ready(request) {
+        if !self.extension_ready(&request) {
             self.plugins.extensions.message =
-                Some("设备忙、连接或授权已变化，请重新选择操作".into());
+                Some("设备忙、连接或插件状态已变化，请重试".into());
             return;
         }
         let page = &mut self.plugins;
-        let Some(host) = &mut page.host else { return };
+        let Some(host) = &mut page.host else {
+            return;
+        };
+        if !host.serial_granted(&request.plugin, request.effect()) {
+            if let Err(error) = host.set_serial_grant(&request.plugin, request.effect(), true) {
+                page.extensions.message = Some(error);
+                return;
+            }
+        }
         page.extensions.outcomes.remove(&request.plugin);
+        page.extensions.message = None;
         match host.invoke_serial_at(
             &request.plugin,
             request.surface.host(),
             &request.action,
             request.generation,
         ) {
-            Ok(call_id) => page.extensions.running = Some((request.clone(), call_id)),
-            Err(e) => page.extensions.message = Some(e),
+            Ok(call_id) => page.extensions.running = Some((request, call_id)),
+            Err(error) => page.extensions.message = Some(error),
+        }
+    }
+
+    pub(crate) fn activate_detected_extensions(&mut self, detected: &[String]) -> bool {
+        let mut active = None;
+        for id in detected {
+            if self.extension_available(id) {
+                active = Some(id.clone());
+            }
+        }
+        let Some(id) = active else {
+            return false;
+        };
+        if self.plugins.extensions.active.as_deref() != Some(id.as_str()) {
+            self.plugins.extensions.active = Some(id);
+            self.plugins.extensions.message = None;
+        }
+        self.auto_open_extensions();
+        true
+    }
+
+    fn activate_extension(&mut self, id: &str) {
+        if self.extension_available(id) && self.plugins.extensions.active.as_deref() != Some(id) {
+            self.plugins.extensions.active = Some(id.to_owned());
+            self.plugins.extensions.message = None;
         }
     }
 
@@ -365,352 +356,263 @@ impl Desktop {
             surface.key(),
             action.id
         ));
-        let title = title(plugin, action);
-        let is_panel = matches!(surface, Surface::Panel(_));
-        let label = if is_panel {
-            title.to_owned()
-        } else {
-            let hint = if self
-                .plugins
-                .host
-                .as_ref()
-                .is_some_and(|h| h.serial_granted(&plugin.id, action.effect))
-            {
-                ""
-            } else {
-                "（在右栏「扩展」授权）"
-            };
-            if matches!(surface, Surface::Floating) {
-                format!("{title}{hint}")
-            } else {
-                format!("{} · {title}{hint}", plugin.name)
-            }
-        };
-        if state.pending.as_ref() == Some(&request) {
-            let prompt = if is_panel {
-                "确认执行查询并刷新面板"
-            } else {
-                "将临时接管串口"
-            };
-            let confirm = plugin
-                .commands
-                .iter()
-                .find(|c| c.id == action.command)
-                .and_then(|c| c.confirm.clone())
-                .unwrap_or_default();
-            let container = if is_panel {
-                col().gap_1()
-            } else {
-                row().flex_wrap().gap_1()
-            };
-            return container
-                .child(muted(format!("{label} · {prompt} {confirm}")).text_color(rgb(0xf1c27d)))
-                .child(
-                    row()
-                        .child(Self::button(
-                            cx,
-                            SharedString::from(format!("extension-dismiss/{}", plugin.id)),
-                            "取消",
-                            false,
-                            |s, _, _| s.plugins.extensions.pending = None,
-                        ))
-                        .child(Self::segment(
-                            cx,
-                            SharedString::from(format!("extension-confirm/{}", plugin.id)),
-                            "确认执行",
-                            true,
-                            self.extension_ready(&request),
-                            move |s, _, _| s.confirm_extension(&request),
-                        )),
-                );
-        }
+        let label = title(plugin, action).to_owned();
         if state
             .running
             .as_ref()
             .is_some_and(|(active, _)| *active == request)
         {
-            return row().child(muted(label)).child(Self::segment(
-                cx,
-                SharedString::from(format!("extension-cancel/{}", plugin.id)),
-                "取消运行",
-                false,
-                true,
-                |s, _, _| s.plugins.cancel_running(),
-            ));
+            return row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(muted(label))
+                .child(Self::segment(
+                    cx,
+                    SharedString::from(format!("extension-cancel/{}", plugin.id)),
+                    "取消运行",
+                    false,
+                    true,
+                    |s, _, _| s.plugins.cancel_running(),
+                ));
         }
-        row().child(Self::segment(
-            cx,
-            key,
-            label,
-            false,
-            state.pending.is_none() && self.extension_ready(&request),
-            move |s, _, _| s.request_extension(request.clone()),
-        ))
+        let enabled = self.extension_ready(&request);
+        let action_request = request.clone();
+        let button = if let Some(icon_name) = action.icon.as_deref() {
+            Self::segment_icon(
+                cx,
+                key,
+                icon_name,
+                label,
+                false,
+                enabled,
+                move |s, _, _| s.invoke_extension(action_request.clone()),
+            )
+        } else {
+            Self::segment(
+                cx,
+                key,
+                label,
+                false,
+                enabled,
+                move |s, _, _| s.invoke_extension(action_request.clone()),
+            )
+        };
+        row().child(button)
     }
 
     pub(crate) fn extension_panel(&self, cx: &Context<Self>) -> Div {
-        let epoch = self.plugins.load_epoch;
+        let available: Vec<(&Plugin, &SerialExtensions)> = self
+            .plugins
+            .extensions()
+            .filter(|(plugin, ext)| self.extension_visible(plugin) && has_content(ext))
+            .collect();
         let mut body = col().gap_3();
         if let Some(message) = &self.plugins.extensions.message {
             body = body.child(muted(message.clone()));
         }
-        for (plugin, ext) in self.plugins.extensions() {
-            if !self.extension_visible(plugin) {
-                continue;
-            }
-            let generation = self.extension_generation(&plugin.id);
-            let mut card = col()
-                .gap_2()
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .child(plugin.name.clone()),
-                )
-                .child(muted(plugin.id.clone()));
-            if !ext.actions.is_empty() {
-                card = card.child(muted(if generation.is_some() {
-                    "仅授权本次连接，点击并确认后执行"
-                } else {
-                    "连接串口后可授权操作"
-                }));
-            }
-            for (effect, name) in [
-                (SerialEffect::Query, "查询"),
-                (SerialEffect::Control, "控制"),
-            ] {
-                if !ext.actions.iter().any(|a| a.effect == effect) {
-                    continue;
-                }
+        if available.is_empty() {
+            return body.child(muted("当前串口没有可用的扩展插件。"));
+        }
+        let active = self.plugins.extensions.active.as_deref().and_then(|id| {
+            available
+                .iter()
+                .copied()
+                .find(|(plugin, _)| plugin.id == id)
+        });
+        let Some((plugin, ext)) = active else {
+            body = body
+                .child(div().font_weight(FontWeight::BOLD).child("选择要激活的扩展"))
+                .child(muted("当前串口尚未识别到扩展插件，请选择要激活的插件。"));
+            for (plugin, ext) in &available {
                 let id = plugin.id.clone();
-                let granted = self
-                    .plugins
-                    .host
+                let subtitle = ext
+                    .detection
                     .as_ref()
-                    .is_some_and(|h| h.serial_granted(&id, effect));
-                card = card.child(Self::segment(
-                    cx,
-                    SharedString::from(format!("grant/{id}/{name}")),
-                    format!("{}{name}", if granted { "撤销" } else { "允许" }),
-                    granted,
-                    generation.is_some() && !self.plugins.busy,
-                    move |s, _, _| {
-                        if let Some(generation) = generation {
-                            s.grant_extension(&id, effect, !granted, generation, epoch);
-                        }
-                    },
-                ));
+                    .map(|detection| detection.title.clone())
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| plugin.name.clone());
+                body = body.child(
+                    col()
+                        .gap_1()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(BG))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(plugin.name.clone()),
+                                )
+                                .child(div().flex_1())
+                                .child(Self::segment(
+                                    cx,
+                                    SharedString::from(format!("extension-activate-{}", plugin.id)),
+                                    "激活",
+                                    false,
+                                    !self.plugins.busy,
+                                    move |s, _, _| s.activate_extension(&id),
+                                )),
+                        )
+                        .child(muted(format!("{} · {}", subtitle, plugin.id)))
+                        .when(!ext.actions.is_empty(), |d| {
+                            d.child(muted(format!("可用操作 {} 个", ext.actions.len())))
+                        }),
+                );
             }
-            for panel in &ext.panels {
-                let mut view = col()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(BG))
-                    .child(panel.title.clone());
-                for name in &panel.fields {
-                    let value = self
-                        .plugins
-                        .extensions
-                        .values
-                        .get(&FieldKey::new(&plugin.id, &panel.id, name))
-                        .or_else(|| {
-                            panel
-                                .initial
-                                .iter()
-                                .find(|[k, _]| k == name)
-                                .map(|[_, v]| v)
-                        })
-                        .map_or("—", String::as_str);
-                    view = view.child(
-                        col()
-                            .child(muted(name.clone()))
-                            .child(div().text_color(rgb(BLUE)).child(value.to_owned())),
-                    );
-                }
-                for id in &panel.actions {
-                    if let Some(action) = ext.actions.iter().find(|a| &a.id == id) {
-                        view = view.child(self.extension_action(
-                            plugin,
-                            Surface::Panel(panel.id.clone()),
-                            action,
-                            cx,
-                        ));
-                    }
-                }
-                card = card.child(view);
-            }
-            body = body.child(card);
-        }
-        body
-    }
+            return body;
+        };
 
-    pub(crate) fn extension_toolbar(&self, cx: &Context<Self>) -> Div {
-        let mut controls = row().flex_none();
-        for (plugin, ext) in self.plugins.extensions() {
-            if !self.extension_visible(plugin) {
-                continue;
-            }
-            for id in &ext.toolbar {
-                if let Some(action) = ext.actions.iter().find(|a| &a.id == id) {
-                    controls =
-                        controls.child(self.extension_action(plugin, Surface::Toolbar, action, cx));
-                }
-            }
-        }
-        if let Some(message) = &self.plugins.extensions.message {
-            controls = controls.child(muted(message.clone()).max_w(px(300.)).truncate());
-        }
-        div().min_w_0().child(
-            div()
-                .id("serial-shortcuts")
-                .overflow_x_scroll()
-                .child(controls),
-        )
-    }
-
-    fn device_matches(&self) -> Vec<(&Plugin, &crate::device::Association, &SerialExtensions)> {
-        self.device
+        let generation = self.extension_generation(&plugin.id);
+        let association = self
+            .device
             .associations
             .iter()
-            .filter_map(|association| {
-                let plugin = self
-                    .plugins
-                    .entries
-                    .iter()
-                    .find(|plugin| plugin.enabled && plugin.id == association.plugin)?;
-                if !self.extension_visible(plugin) {
-                    return None;
-                }
-                let ext = plugin.serial_extensions.as_ref()?;
-                Some((plugin, association, ext))
-            })
-            .collect()
-    }
-
-    pub(crate) fn device_badge(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        let matches = self.device_matches();
-        if matches.is_empty() {
-            return None;
-        }
-        let label = if self.device.hidden {
-            format!("设备关联 · {}", matches.len())
-        } else if matches.len() == 1 {
-            let title: String = matches[0].1.title.chars().take(16).collect();
-            format!("设备关联 · {title}")
+            .find(|association| association.plugin == plugin.id);
+        let mut card = col()
+            .gap_3()
+            .child(
+                row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .child(plugin.name.clone()),
+                    )
+                    .child(div().flex_1())
+                    .when(available.len() > 1, |d| {
+                        d.child(muted(format!("{} 个扩展", available.len())))
+                    }),
+            )
+            .child(muted(plugin.id.clone()));
+        let (status, color) = if let Some(association) = association {
+            (
+                format!("已识别 · {} · {}", association.title, association.evidence),
+                GREEN,
+            )
+        } else if generation.is_none() {
+            ("连接串口后可执行扩展操作".to_string(), DIM)
         } else {
-            format!("设备关联 · {} 个插件", matches.len())
+            ("已激活 · 操作与当前串口共享事务队列".to_string(), BLUE)
         };
-        Some(Self::segment(
-            cx,
-            "device-associations-toggle",
-            label,
-            !self.device.hidden,
-            true,
-            |s, _, _| s.device.toggle_hidden(),
-        ))
-    }
+        card = card.child(muted(status).text_color(rgb(color)));
 
-    pub(crate) fn device_floating(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        if self.device.hidden {
-            return None;
-        }
-        let matches = self.device_matches();
-        if matches.is_empty() {
-            return None;
-        }
-        let total = matches.len();
-        let mut entries = col().gap_2();
-        for (plugin, association, ext) in
-            matches.into_iter().take(crate::device::MAX_VISIBLE_MATCHES)
-        {
-            let mut actions = row().flex_wrap().gap_1();
-            for id in &ext.floating {
-                if let Some(action) = ext.actions.iter().find(|action| action.id == *id) {
-                    actions =
-                        actions.child(self.extension_action(plugin, Surface::Floating, action, cx));
-                }
+        let mut quick_actions = Vec::new();
+        for action in &ext.actions {
+            if action.effect != SerialEffect::Control {
+                continue;
             }
-            let plugin_id = plugin.id.clone();
-            actions = actions.child(Self::segment(
-                cx,
-                SharedString::from(format!("device-open-{}", plugin.id)),
-                "打开工具",
-                false,
-                true,
-                move |s, _, cx| s.navigate(Page::Plugin(plugin_id.clone()), cx),
-            ));
-            let mut block = col()
-                .gap_1()
-                .p_2()
+            let surface = if ext.toolbar.contains(&action.id) {
+                Surface::Toolbar
+            } else if ext.floating.contains(&action.id) {
+                Surface::Floating
+            } else {
+                continue;
+            };
+            quick_actions.push((surface, action));
+        }
+        if !quick_actions.is_empty() {
+            let mut operations = row().flex_wrap().items_center().gap_2();
+            for (surface, action) in quick_actions {
+                operations = operations.child(self.extension_action(plugin, surface, action, cx));
+            }
+            card = card.child(
+                col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("快捷操作"),
+                    )
+                    .child(operations),
+            );
+        }
+
+        for panel in &ext.panels {
+            let mut view = col()
+                .gap_2()
+                .p_3()
                 .rounded_md()
                 .bg(rgb(BG))
                 .border_1()
                 .border_color(rgb(LINE))
                 .child(
-                    row()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(association.title.clone()),
-                        )
-                        .child(div().flex_1())
-                        .child(muted(format!("已关联 · {}", association.evidence))),
-                )
-                .child(muted(format!("{} · {}", plugin.name, plugin.id)).truncate())
-                .child(actions);
-            if let Some(outcome) = self.plugins.extensions.outcomes.get(&plugin.id) {
-                block = block.child(
                     div()
-                        .text_size(px(12.))
-                        .text_color(rgb(TEXT))
-                        .child(outcome.clone()),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(panel.title.clone()),
+                );
+            for name in &panel.fields {
+                let value = self
+                    .plugins
+                    .extensions
+                    .values
+                    .get(&FieldKey::new(&plugin.id, &panel.id, name))
+                    .or_else(|| {
+                        panel
+                            .initial
+                            .iter()
+                            .find(|[k, _]| k == name)
+                            .map(|[_, v]| v)
+                    })
+                    .map_or("—", String::as_str);
+                view = view.child(
+                    col()
+                        .child(muted(name.clone()))
+                        .child(div().text_color(rgb(BLUE)).child(value.to_owned())),
                 );
             }
-            entries = entries.child(block);
-        }
-        let mut card = col()
-            .gap_2()
-            .child(
-                row()
-                    .child(div().font_weight(FontWeight::BOLD).child("设备关联"))
-                    .child(div().flex_1())
-                    .child(Self::segment(
+            for id in &panel.actions {
+                if let Some(action) = ext.actions.iter().find(|a| &a.id == id) {
+                    view = view.child(self.extension_action(
+                        plugin,
+                        Surface::Panel(panel.id.clone()),
+                        action,
                         cx,
-                        "device-associations-hide",
-                        "隐藏",
-                        false,
-                        true,
-                        |s, _, _| s.device.toggle_hidden(),
-                    )),
-            )
-            .child(muted(
-                "根据当前串口日志或 USB 信息被动识别，操作仍走现有授权与事务队列",
-            ))
-            .child(entries);
-        if total > crate::device::MAX_VISIBLE_MATCHES {
-            card = card.child(muted(format!(
-                "另有 {} 个匹配插件，请在左侧工具页中查看",
-                total - crate::device::MAX_VISIBLE_MATCHES
-            )));
+                    ));
+                }
+            }
+            card = card.child(view);
         }
-        Some(
-            div()
-                .id("device-associations-panel")
-                .absolute()
-                .top(px(12.))
-                .right(px(86.))
-                .w(px(286.))
-                .max_h(px(400.))
-                .occlude()
-                .overflow_y_scroll()
-                .shadow_lg()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(PANEL))
-                .p_3()
-                .child(card),
-        )
+
+        if let Some(outcome) = self.plugins.extensions.outcomes.get(&plugin.id) {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(TEXT))
+                    .whitespace_normal()
+                    .child(outcome.clone()),
+            );
+        }
+
+        if available.len() > 1 {
+            let mut switches = row().flex_wrap().items_center().gap_1();
+            for (candidate, _) in &available {
+                let id = candidate.id.clone();
+                switches = switches.child(Self::segment(
+                    cx,
+                    SharedString::from(format!("extension-switch-{}", candidate.id)),
+                    candidate.name.clone(),
+                    candidate.id == plugin.id,
+                    !self.plugins.busy,
+                    move |s, _, _| s.activate_extension(&id),
+                ));
+            }
+            card = card
+                .child(col().gap_1().child(muted("切换扩展")).child(switches));
+        }
+        body = body.child(card);
+        body
     }
 }
 
@@ -730,54 +632,27 @@ impl Desktop {
         if self.plugins.extensions.running.is_some() {
             return false;
         }
+        self.exercise_extension_smoke(cx);
         let generation = self.extension_generation(DEMO).expect("connected demo");
         let epoch = self.plugins.load_epoch;
-        let grants = |s: &Self, effect| {
-            s.plugins
-                .host
-                .as_ref()
-                .is_some_and(|host| host.serial_granted(DEMO, effect))
-        };
-        if grants(self, SerialEffect::Query) {
-            let state = &self.plugins.extensions;
-            assert_eq!(
-                state
-                    .values
-                    .get(&FieldKey::new(DEMO, "device", "status"))
-                    .map(String::as_str),
-                Some("运行"),
-                "{:?}",
-                state.message
-            );
-            self.grant_extension(DEMO, SerialEffect::Query, false, generation, epoch);
-            self.grant_extension(DEMO, SerialEffect::Control, true, generation, epoch);
-            return false;
-        }
-        if grants(self, SerialEffect::Control) {
-            if self
-                .plugins
-                .extensions
-                .outcomes
-                .get(DEMO)
-                .is_some_and(|outcome| outcome.contains("[模拟] 重启设备完成"))
-            {
-                self.grant_extension(DEMO, SerialEffect::Control, false, generation, epoch);
-                return true;
-            }
+        let queried = self
+            .plugins
+            .extensions
+            .values
+            .get(&FieldKey::new(DEMO, "device", "status"))
+            .is_some_and(|value| value == "运行");
+        if !queried {
+            self.activate_extension(DEMO);
             let request = Request {
                 plugin: DEMO.into(),
-                surface: Surface::Floating,
-                action: "restart".into(),
-                effect: SerialEffect::Control,
+                surface: Surface::Panel("device".into()),
+                action: "refresh".into(),
+                effect: SerialEffect::Query,
                 generation,
                 epoch,
             };
-            if !self.extension_ready(&request) {
-                return false;
-            }
-            self.request_extension(request.clone());
-            assert_eq!(self.plugins.extensions.pending.as_ref(), Some(&request));
-            self.confirm_extension(&request);
+            assert!(self.extension_ready(&request));
+            self.invoke_extension(request);
             assert_eq!(
                 self.plugins.running(),
                 Some(DEMO),
@@ -786,34 +661,38 @@ impl Desktop {
             );
             return false;
         }
-        self.exercise_extension_smoke(cx);
-        self.grant_extension(DEMO, SerialEffect::Query, true, generation, epoch);
-        let request = Request {
-            plugin: DEMO.into(),
-            surface: Surface::Panel("device".into()),
-            action: "refresh".into(),
-            effect: SerialEffect::Query,
-            generation,
-            epoch,
-        };
-        self.request_extension(request.clone());
-        self.confirm_extension(&request);
-        assert_eq!(
-            self.plugins.running(),
-            Some(DEMO),
-            "{:?}",
-            self.plugins.extensions.message
-        );
-        false
+        if !self
+            .plugins
+            .extensions
+            .outcomes
+            .get(DEMO)
+            .is_some_and(|outcome| outcome.contains("[模拟] 重启设备完成"))
+        {
+            let request = Request {
+                plugin: DEMO.into(),
+                surface: Surface::Toolbar,
+                action: "restart".into(),
+                effect: SerialEffect::Control,
+                generation,
+                epoch,
+            };
+            assert!(self.extension_ready(&request));
+            self.invoke_extension(request);
+            assert_eq!(
+                self.plugins.running(),
+                Some(DEMO),
+                "{:?}",
+                self.plugins.extensions.message
+            );
+            return false;
+        }
+        true
     }
 
     pub(crate) fn exercise_extension_smoke(&mut self, cx: &mut Context<Self>) {
         self.bind_plugins();
         let access = self.plugin_access().expect("connected demo");
         assert!(access.is_demo());
-        assert!(self.plugins.running().is_none());
-        let _ = self.extension_panel(cx);
-        let _ = self.extension_toolbar(cx);
         assert!(self.plugins.running().is_none());
         let Some((plugin, ext)) = self
             .plugins
@@ -823,6 +702,13 @@ impl Desktop {
         else {
             return;
         };
+        self.activate_extension(&plugin);
+        assert_eq!(
+            self.plugins.extensions.active.as_deref(),
+            Some(plugin.as_str())
+        );
+        let _ = self.extension_panel(cx);
+        assert!(self.plugins.running().is_none());
         let generation = access.generation();
         let epoch = self.plugins.load_epoch;
         for action in &ext.actions {
@@ -831,16 +717,21 @@ impl Desktop {
                 .iter()
                 .find(|p| p.actions.contains(&action.id))
                 .map(|p| p.id.clone());
+            let surface = if let Some(panel) = panel {
+                Surface::Panel(panel)
+            } else if ext.toolbar.contains(&action.id) {
+                Surface::Toolbar
+            } else {
+                Surface::Floating
+            };
             let request = Request {
                 plugin: plugin.clone(),
-                surface: panel.map_or(Surface::Toolbar, Surface::Panel),
+                surface,
                 action: action.id.clone(),
                 effect: action.effect,
                 generation,
                 epoch,
             };
-            assert!(!self.extension_ready(&request));
-            self.grant_extension(&plugin, action.effect, true, generation, epoch);
             assert!(self.extension_ready(&request));
             assert!(!self.extension_ready(&Request {
                 generation: generation.wrapping_add(1),
@@ -854,15 +745,7 @@ impl Desktop {
                 action: "erase".into(),
                 ..request.clone()
             }));
-            self.request_extension(request.clone());
-            assert_eq!(self.plugins.extensions.pending.as_ref(), Some(&request));
             let _ = self.extension_panel(cx);
-            let _ = self.extension_toolbar(cx);
-            assert!(self.plugins.running().is_none());
-            self.grant_extension(&plugin, action.effect, false, generation, epoch);
-            assert!(self.plugins.extensions.pending.is_none());
-            self.confirm_extension(&request);
-            assert!(!self.extension_ready(&request));
             assert!(self.plugins.running().is_none());
         }
     }

@@ -27,6 +27,14 @@ impl Block {
     pub fn last_seq(&self) -> u64 {
         self.seq + (self.reads - 1) as u64
     }
+    /// Whether this display block covers the given raw event number.
+    pub fn contains_seq(&self, seq: u64) -> bool {
+        seq >= self.seq && seq <= self.last_seq()
+    }
+    /// Number of raw reads coalesced into this block.
+    pub fn reads(&self) -> usize {
+        self.reads
+    }
     pub fn raw_lines(&self) -> impl Iterator<Item = &[u8]> {
         raw_lines(&self.bytes)
     }
@@ -186,6 +194,25 @@ mod tests {
         assert_eq!(&*result[1].bytes, b"d");
         assert_eq!(blocks(chunks, 0).len(), 4);
         assert_eq!(blocks(chunks, 100).len(), 1);
+    }
+
+    #[test]
+    fn rx_usb_split_within_idle_merges_into_one_block() {
+        let mut first = vec![0xFE, 0xA5];
+        first.extend((0..30).map(|i| i as u8));
+        assert_eq!(first.len(), 32);
+        let second = [0xE2, 0xB5];
+        let mut expected = first.clone();
+        expected.extend_from_slice(&second);
+        let result = blocks(&[(0, &first), (11, &second)], 20);
+        assert_eq!(result.len(), 1);
+        assert_eq!(&*result[0].bytes, expected.as_slice());
+        assert_eq!(result[0].reads(), 2);
+        assert_eq!(result[0].last_seq(), 1);
+        assert!(result[0].contains_seq(0));
+        assert!(result[0].contains_seq(1));
+        assert_eq!(blocks(&[(0, &first), (11, &second)], 50).len(), 1);
+        assert_eq!(blocks(&[(0, &first), (11, &second)], 10).len(), 2);
     }
 
     #[test]

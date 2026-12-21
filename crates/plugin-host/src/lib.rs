@@ -2,6 +2,10 @@
 mod serial;
 pub use rustcom_plugin_api::{
     SerialAction, SerialDetection, SerialEffect, SerialExtensions, SerialPanel, SerialUsbMatch,
+    UiAction, UiActionContribution, UiConnectionState, UiContributions, UiDataBits, UiDocument,
+    UiFlowControl, UiHostAction, UiHostState, UiKeyValue, UiNode, UiParity, UiPortOption,
+    UiPresentation, UiSidebarPanel, UiSlot, UiStopBits, UiTabContribution, UiTabItem, UiThemeMode,
+    UiTone,
 };
 pub use serial::SerialUpdate;
 mod jobs;
@@ -14,6 +18,7 @@ use rustcom_core::Access;
 use rustcom_plugin_api::Panel;
 use std::collections::HashMap;
 use std::fs;
+use std::thread::JoinHandle;
 mod registry;
 use registry::{Entry, PackageRecord, RollbackTarget};
 use rustcom_plugin_api::MAX_INPUT;
@@ -39,11 +44,63 @@ pub struct Plugin {
     pub tab: String,
     pub groups: Vec<Group>,
     pub serial_extensions: Option<SerialExtensions>,
+    pub ui_presentation: UiPresentation,
+    pub contributes: Option<UiContributions>,
+    pub ui: Option<UiDocument>,
 }
 pub struct Update {
     pub plugin: String,
     pub generation: u64,
     pub panel: Panel,
+}
+#[derive(Clone, Debug)]
+pub enum RuntimeUiEvent {
+    Schema {
+        plugin: String,
+        registration: String,
+        schema: UiDocument,
+    },
+    Window {
+        plugin: String,
+        handle: u64,
+    },
+    Command {
+        plugin: String,
+        request: u64,
+        command: String,
+        input: String,
+    },
+    HostAction {
+        plugin: String,
+        request: u64,
+        action: UiHostAction,
+    },
+    Error {
+        plugin: String,
+        message: String,
+    },
+}
+
+struct UiJob {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    requests: tokio::sync::mpsc::UnboundedSender<process::UiEventRequest>,
+    updates: std::sync::mpsc::Receiver<RuntimeUiEvent>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl UiJob {
+    fn cancel(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    fn join(mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 pub struct Host {
     path: PathBuf,
@@ -58,6 +115,7 @@ pub struct Host {
     stopping: Vec<Job>,
     completed: Vec<Update>,
     serial: serial::State,
+    ui_jobs: HashMap<String, UiJob>,
 }
 impl Host {
     pub fn update_sources(&self) -> Vec<(String, String, String)> {
@@ -164,6 +222,7 @@ impl Host {
             stopping: vec![],
             completed: vec![],
             serial: serial::State::default(),
+            ui_jobs: HashMap::new(),
         })
     }
     pub fn list(&self) -> Vec<Plugin> {
@@ -182,6 +241,9 @@ impl Host {
                     tab: m.tab_label(),
                     groups: m.groups.clone(),
                     serial_extensions: e.extensions().cloned(),
+                    ui_presentation: m.ui_presentation,
+                    contributes: m.contributes.clone(),
+                    ui: m.ui.clone(),
                 }
             })
             .collect()
@@ -492,6 +554,28 @@ impl Host {
         self.completed.retain(|update| update.plugin != id);
     }
     pub fn invoke(&mut self, id: &str, command: &str, input: &str) -> Result<(), String> {
+        self.invoke_with_ui_request(id, command, input, None)
+    }
+
+    /// Invoke a declared command on behalf of an embedded plugin UI.
+    /// The completed result is routed back through the persistent UI worker.
+    pub fn invoke_ui(
+        &mut self,
+        id: &str,
+        command: &str,
+        input: &str,
+        ui_request: u64,
+    ) -> Result<(), String> {
+        self.invoke_with_ui_request(id, command, input, Some(ui_request))
+    }
+
+    fn invoke_with_ui_request(
+        &mut self,
+        id: &str,
+        command: &str,
+        input: &str,
+        ui_request: Option<u64>,
+    ) -> Result<(), String> {
         if self.jobs.iter().any(|job| job.id == id) {
             return Err("请等待当前插件结束".into());
         }
@@ -554,6 +638,7 @@ impl Host {
                 timeout_secs,
             },
             &self.path,
+            ui_request,
         )?;
         self.jobs.push(job);
         Ok(())
@@ -589,10 +674,236 @@ impl Host {
     pub fn observing(&self, id: &str) -> bool {
         self.observers.contains_key(id)
     }
+
+    /// Starts the optional persistent runtime UI worker declared with `ui.runtime`.
+    pub fn start_ui(&mut self, id: &str) -> Result<(), String> {
+        if self
+            .ui_jobs
+            .get(id)
+            .and_then(|job| job.worker.as_ref())
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return Ok(());
+        }
+        if let Some(mut dead) = self.ui_jobs.remove(id) {
+            dead.cancel();
+            dead.join();
+        }
+        let entry = self.entries[self.index(id)?].clone();
+        let embedded = entry.manifest.ui_presentation == UiPresentation::EmbeddedWindow;
+        if !entry.enabled {
+            return Err("插件未启用".into());
+        }
+        if embedded && !entry.manifest.allows("ui.embedded") {
+            return Err("插件未声明 ui.embedded 权限".into());
+        }
+        if !embedded && !entry.manifest.allows("ui.runtime") {
+            return Err("插件未声明 ui.runtime 权限".into());
+        }
+        entry.verify()?;
+        let (cancel, stop) = tokio::sync::oneshot::channel();
+        let (requests, request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let worker_entry = entry;
+        let worker = std::thread::Builder::new()
+            .name(format!("plugin-ui-{id}"))
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let result = if embedded {
+                    rt.block_on(process::embedded_ui_session(
+                        worker_entry,
+                        request_rx,
+                        update_tx,
+                        stop,
+                    ))
+                } else {
+                    rt.block_on(process::ui_session(
+                        worker_entry,
+                        request_rx,
+                        update_tx,
+                        stop,
+                    ))
+                };
+                let _ = result;
+            })
+            .map_err(registry::error)?;
+        self.ui_jobs.insert(
+            id.to_owned(),
+            UiJob {
+                stop: Some(cancel),
+                requests,
+                updates: update_rx,
+                worker: Some(worker),
+            },
+        );
+        Ok(())
+    }
+
+    pub fn ui_event(
+        &mut self,
+        id: &str,
+        component: &str,
+        event: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        if component.trim().is_empty() || event.trim().is_empty() {
+            return Err("UI 事件缺少组件或事件名".into());
+        }
+        if component.len() > 128 || event.len() > 128 || value.len() > 4096 {
+            return Err("UI 事件内容超过上限".into());
+        }
+        let job = self
+            .ui_jobs
+            .get(id)
+            .ok_or_else(|| "插件运行时 UI 尚未启动".to_string())?;
+        job.requests
+            .send(process::UiEventRequest::Event {
+                component: component.to_owned(),
+                event: event.to_owned(),
+                value: value.to_owned(),
+            })
+            .map_err(|_| "插件运行时 UI 进程已退出".into())
+    }
+
+    fn ui_request(&self, id: &str, request: process::UiEventRequest) -> Result<(), String> {
+        let job = self
+            .ui_jobs
+            .get(id)
+            .ok_or_else(|| "插件运行时 UI 尚未启动".to_string())?;
+        job.requests
+            .send(request)
+            .map_err(|_| "插件运行时 UI 进程已退出".into())
+    }
+
+    /// Update the reserved host-client rectangle for an embedded plugin window.
+    pub fn ui_rect(
+        &self,
+        id: &str,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), String> {
+        if width <= 0 || height <= 0 || width > 16_384 || height > 16_384 {
+            return Err("嵌入式 UI 区域尺寸无效".into());
+        }
+        self.ui_request(
+            id,
+            process::UiEventRequest::Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+        )
+    }
+
+    /// Show or hide an embedded plugin window without restarting its process.
+    pub fn ui_visible(&self, id: &str, visible: bool) -> Result<(), String> {
+        self.ui_request(id, process::UiEventRequest::Visible { visible })
+    }
+
+    /// Send a completed command invocation back to an embedded plugin UI.
+    pub fn ui_command_result(
+        &self,
+        id: &str,
+        request: u64,
+        ok: bool,
+        output: String,
+    ) -> Result<(), String> {
+        self.ui_request(
+            id,
+            process::UiEventRequest::CommandResult {
+                request,
+                ok,
+                output,
+            },
+        )
+    }
+
+    pub fn ui_running(&self, id: &str) -> bool {
+        self.ui_jobs.contains_key(id)
+    }
+
+    /// Push host-maintained capability state to an embedded plugin UI.
+    pub fn ui_host_state(&self, id: &str, state: UiHostState) -> Result<(), String> {
+        self.ui_request(id, process::UiEventRequest::HostState { state })
+    }
+
+    /// Return the outcome of a host action requested by an embedded plugin UI.
+    pub fn ui_host_result(
+        &self,
+        id: &str,
+        request: u64,
+        ok: bool,
+        message: String,
+    ) -> Result<(), String> {
+        self.ui_request(
+            id,
+            process::UiEventRequest::HostResult {
+                request,
+                ok,
+                message,
+            },
+        )
+    }
+
+    /// Forward one bounded command/observer panel to an embedded plugin UI.
+    pub fn ui_panel(&self, id: &str, panel: &Panel) -> Result<(), String> {
+        panel.validate()?;
+        self.ui_request(
+            id,
+            process::UiEventRequest::Panel {
+                panel: panel.clone(),
+            },
+        )
+    }
+
+    /// Whether this plugin declares the embedded native-window presentation.
+    pub fn ui_embedded(&self, id: &str) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| entry.manifest.id == id)
+            .is_some_and(|entry| entry.manifest.ui_presentation == UiPresentation::EmbeddedWindow)
+    }
+
+    pub fn drain_ui(&mut self) -> Vec<RuntimeUiEvent> {
+        let mut out = Vec::new();
+        let mut finished = Vec::new();
+        for (id, job) in &mut self.ui_jobs {
+            while let Ok(event) = job.updates.try_recv() {
+                out.push(event);
+            }
+            if job.worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+                finished.push(id.clone());
+            }
+        }
+        // A finished worker has completed every send; reaping it here lets the UI
+        // observe the exit after its queued events and optionally restart it.
+        for id in finished {
+            if let Some(job) = self.ui_jobs.remove(&id) {
+                job.join();
+            }
+        }
+        out
+    }
+
+    /// Stop a persistent UI worker (and its plugin UI process) for `id`.
+    pub fn stop_ui(&mut self, id: &str) {
+        if let Some(job) = self.ui_jobs.remove(id) {
+            job.join();
+        }
+    }
     fn stop_plugin(&mut self, id: &str) {
         self.serial.forget(id);
         self.unobserve(id);
         self.cancel_plugin(id);
+        self.stop_ui(id);
         self.plugin_access.remove(id);
         self.completed.retain(|update| update.plugin != id);
     }
@@ -623,16 +934,23 @@ impl Host {
         let id = job.id.clone();
         let mut updates = vec![];
         job.collect(&mut updates);
+        let ui_request = job.ui_request;
         let result = job.join();
-        if self.serial.pending_matches(&id) {
+        let result = if self.serial.pending_matches(&id) {
             let call = self.serial.pending.take().unwrap();
-            return Some((
-                id,
-                result.and_then(|output| self.finish_serial(call, output)),
-            ));
-        }
-        if result.is_ok() {
-            self.completed.extend(updates);
+            result.and_then(|output| self.finish_serial(call, output))
+        } else {
+            if result.is_ok() {
+                self.completed.extend(updates);
+            }
+            result
+        };
+        if let Some(request) = ui_request {
+            let (ok, output) = match &result {
+                Ok(output) => (true, output.clone()),
+                Err(error) => (false, error.clone()),
+            };
+            let _ = self.ui_command_result(&id, request, ok, output);
         }
         Some((id, result))
     }
@@ -673,6 +991,9 @@ impl Drop for Host {
         }
         for job in self.stopping.drain(..) {
             let _ = job.join();
+        }
+        for (_, job) in self.ui_jobs.drain() {
+            job.join();
         }
     }
 }

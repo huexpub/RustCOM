@@ -37,6 +37,9 @@ fn plugin(
 ) -> Plugin {
     Plugin {
         serial_extensions: None,
+        ui_presentation: rustcom_plugin_host::UiPresentation::Schema,
+        contributes: None,
+        ui: None,
         id: id.into(),
         name: name.into(),
         version: "1.0.0".into(),
@@ -626,12 +629,8 @@ impl Desktop {
                                     assert_eq!(s.device.associations.len(), 1);
                                     assert_eq!(s.device.associations[0].title, "回环测试设备");
                                     assert_eq!(s.device.associations[0].evidence, "RX 日志特征");
-                                    assert!(s.device_badge(cx).is_some());
-                                    assert!(s.device_floating(cx).is_some());
-                                    s.device.toggle_hidden();
-                                    assert!(s.device_floating(cx).is_none());
-                                    assert!(s.device_badge(cx).is_some());
-                                    s.device.toggle_hidden();
+                                    assert_eq!(s.plugins.active_extension(), Some("test.extension"));
+                                    assert!(s.smoke_extensions_open());
                                 }
                                 s.block_scroll.scroll_to(ListOffset {
                                     item_ix: 1,
@@ -730,8 +729,6 @@ impl Desktop {
                                 assert!(!s.hub.is_open(uart::DEMO));
                                 assert!(!s.closing && s.retry.is_none());
                                 assert!(s.device.associations.is_empty());
-                                assert!(s.device_badge(cx).is_none());
-                                assert!(s.device_floating(cx).is_none());
                                 // Exercise the cancellation button state with a stopped worker.
                                 let counts = (s.events.len(), s.rx, s.tx, s.cursor);
                                 s.status = Status::Failed("offline".into());
@@ -1172,7 +1169,7 @@ impl Desktop {
                             29 if s.status == Status::Connected => {
                                 assert!(s.recording.running());
                                 s.settings_tab = SettingsTab::History;
-                                s.appearance = appearance::Mode::Auto;
+                                s.appearance = appearance::Mode::Dark;
                             }
                             30 => {
                                 let path = std::fs::read_dir(captures.path()).unwrap()

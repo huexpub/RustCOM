@@ -15,6 +15,7 @@ pub(super) enum PortChoice {
 pub(super) struct PluginPortState {
     pub choice: PortChoice,
     pub lease: Option<String>,
+    pub config: Option<Config>,
 }
 
 impl Default for PluginPortState {
@@ -22,8 +23,18 @@ impl Default for PluginPortState {
         Self {
             choice: PortChoice::Follow,
             lease: None,
+            config: None,
         }
     }
+}
+
+fn same_serial_config(left: &Config, right: &Config) -> bool {
+    same_port(&left.port, &right.port)
+        && left.baud == right.baud
+        && left.bits == right.bits
+        && left.parity == right.parity
+        && left.stop == right.stop
+        && left.flow == right.flow
 }
 
 #[derive(Clone, Debug)]
@@ -118,10 +129,14 @@ impl Desktop {
                 }
             }
             Some((PortChoice::Port(port), _)) => {
-                let config = self.profiles.get(port).cloned().unwrap_or_else(|| Config {
-                    port: port.clone(),
-                    ..Config::default()
-                });
+                let config = state
+                    .and_then(|state| state.config.clone())
+                    .filter(|config| same_port(&config.port, port))
+                    .or_else(|| self.profiles.get(port).cloned())
+                    .unwrap_or_else(|| Config {
+                        port: port.clone(),
+                        ..Config::default()
+                    });
                 return PluginPortInfo {
                     follow: false,
                     selected_port: Some(port.clone()),
@@ -203,14 +218,45 @@ impl Desktop {
         {
             self.hub.release(&old, &PortConsumer::Plugin(id.to_owned()));
         }
+        let following = port.is_none();
         let choice = port.map_or(PortChoice::Follow, PortChoice::Port);
+        let config = match &choice {
+            PortChoice::Port(port) => self
+                .hub
+                .config(port)
+                .cloned()
+                .or_else(|| self.profiles.get(port).cloned())
+                .or_else(|| {
+                    self.plugins.ports.get(id).and_then(|state| {
+                        state
+                            .config
+                            .clone()
+                            .filter(|config| same_port(&config.port, port))
+                    })
+                })
+                .or_else(|| {
+                    Some(Config {
+                        port: port.clone(),
+                        ..Config::default()
+                    })
+                }),
+            PortChoice::Follow => None,
+        };
         self.plugins.ports.insert(
             id.to_owned(),
             PluginPortState {
                 choice,
                 lease: None,
+                config,
             },
         );
+        if following {
+            // Explicitly following the serial page: do not retain any earlier plugin-only
+            // config so the next independent selection starts from the live host profile.
+            if let Some(state) = self.plugins.ports.get_mut(id) {
+                state.config = None;
+            }
+        }
         self.plugins.error = None;
         if self
             .plugins
@@ -245,11 +291,7 @@ impl Desktop {
         let Some(port) = crop.selected_port.clone() else {
             return;
         };
-        let config = self
-            .hub
-            .config(&port)
-            .cloned()
-            .unwrap_or_else(|| crop.config.clone());
+        let config = crop.config.clone();
         match self
             .hub
             .acquire(config, PortConsumer::Plugin(id.to_owned()))
@@ -311,6 +353,178 @@ impl Desktop {
         }
     }
 
+    /// Select and configure an independent plugin-owned port, optionally opening it.
+    pub(crate) fn configure_plugin_port(
+        &mut self,
+        id: &str,
+        config: Config,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        if self.plugins.busy || self.plugins.running_for(id) {
+            return Err("插件忙或正在运行，请稍后再试".into());
+        }
+        let Some(plugin) = self
+            .plugins
+            .entries
+            .iter()
+            .find(|plugin| plugin.enabled && plugin.id == id)
+            .cloned()
+        else {
+            return Err("插件未启用".into());
+        };
+        if !Self::plugin_requires_serial(&plugin) {
+            return Err("插件未获串口权限".into());
+        }
+        let port = config.port.trim();
+        if port.is_empty() || port.len() > 512 || port.chars().any(char::is_control) {
+            return Err("端口名称无效".into());
+        }
+        if !(50..=4_000_000).contains(&config.baud) {
+            return Err("波特率需在 50-4000000 之间".into());
+        }
+        if !self
+            .plugin_port_options(id)
+            .iter()
+            .any(|option| same_port(option, port))
+        {
+            return Err("未找到可选串口".into());
+        }
+
+        let existing = self.plugins.ports.get(id).cloned().unwrap_or_default();
+        if let Some(lease) = existing.lease.clone() {
+            if same_port(&lease, &config.port) {
+                let active = self
+                    .hub
+                    .config(&lease)
+                    .cloned()
+                    .or_else(|| existing.config.clone());
+                if !active
+                    .as_ref()
+                    .is_some_and(|active| same_serial_config(active, &config))
+                {
+                    return Err("串口已打开，请先关闭串口再修改配置".into());
+                }
+                if open {
+                    self.plugins.error = None;
+                    return Ok(format!("{} 已打开", config.port));
+                }
+                if let Some(state) = self.plugins.ports.get_mut(id) {
+                    state.config = Some(config);
+                }
+                self.plugins.error = None;
+                cx.notify();
+                return Ok("配置未变化".into());
+            }
+            self.hub
+                .release(&lease, &PortConsumer::Plugin(id.to_owned()));
+        }
+
+        let normalized = Config {
+            port: port.to_owned(),
+            ..config
+        };
+        self.plugins.ports.insert(
+            id.to_owned(),
+            PluginPortState {
+                choice: PortChoice::Port(normalized.port.clone()),
+                lease: None,
+                config: Some(normalized.clone()),
+            },
+        );
+        if self
+            .plugins
+            .pending_confirm
+            .as_ref()
+            .is_some_and(|pending| pending.plugin == id)
+        {
+            self.plugins.pending_confirm = None;
+        }
+        self.plugins.clear_plugin_output(id);
+        self.plugins.error = None;
+
+        if open {
+            match self
+                .hub
+                .acquire(normalized.clone(), PortConsumer::Plugin(id.to_owned()))
+            {
+                Ok(_) => {
+                    if let Some(state) = self.plugins.ports.get_mut(id) {
+                        state.lease = Some(normalized.port.clone());
+                    }
+                    self.bind_plugins();
+                    cx.notify();
+                    return Ok(format!(
+                        "已打开 {} @ {} bps",
+                        normalized.port, normalized.baud
+                    ));
+                }
+                Err(error) => {
+                    self.bind_plugins();
+                    self.plugins.error = Some(error.clone());
+                    cx.notify();
+                    return Err(error);
+                }
+            }
+        }
+        self.bind_plugins();
+        cx.notify();
+        Ok(format!("已保存 {} 的串口配置", normalized.port))
+    }
+
+    /// Close or detach the plugin's independent pinned port.
+    pub(crate) fn close_plugin_port(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        if self.plugins.busy || self.plugins.running_for(id) {
+            return Err("插件忙或正在运行，请稍后再试".into());
+        }
+        let Some(plugin) = self
+            .plugins
+            .entries
+            .iter()
+            .find(|plugin| plugin.enabled && plugin.id == id)
+            .cloned()
+        else {
+            return Err("插件未启用".into());
+        };
+        if !Self::plugin_requires_serial(&plugin) {
+            return Err("插件未获串口权限".into());
+        }
+        let state = self.plugins.ports.get(id).cloned().unwrap_or_default();
+        let PortChoice::Port(port) = state.choice else {
+            return Err("当前跟随 RustCOM 串口页，请在主串口页关闭".into());
+        };
+        let Some(lease) = state.lease else {
+            return Ok(format!("{port} 已关闭"));
+        };
+        let closed = self
+            .hub
+            .release(&lease, &PortConsumer::Plugin(id.to_owned()));
+        if let Some(state) = self.plugins.ports.get_mut(id) {
+            state.lease = None;
+        }
+        if self
+            .plugins
+            .pending_confirm
+            .as_ref()
+            .is_some_and(|pending| pending.plugin == id)
+        {
+            self.plugins.pending_confirm = None;
+        }
+        self.plugins.clear_plugin_output(id);
+        self.plugins.error = None;
+        self.bind_plugins();
+        cx.notify();
+        if closed {
+            Ok(format!("已关闭 {lease}"))
+        } else {
+            Ok(format!("已离开 {lease}（其他会话保持连接）"))
+        }
+    }
+
     /// Reconcile per-plugin Hub leases with enabled plugins and real open ports.
     /// Called before binding Host accesses. It never opens a new port by itself:
     /// a pinned plugin opens a port only after an explicit click, but automatically
@@ -359,11 +573,26 @@ impl Desktop {
         let mut attach = Vec::new();
         for id in &enabled {
             let state = self.plugins.ports.entry(id.clone()).or_default();
-            if let PortChoice::Port(port) = &state.choice
+            if let PortChoice::Port(port) = state.choice.clone()
                 && state.lease.is_none()
-                && let Some(config) = self.hub.config(port).cloned()
             {
-                attach.push((id.clone(), port.clone(), config));
+                let desired = state
+                    .config
+                    .clone()
+                    .filter(|config| same_port(&config.port, &port))
+                    .or_else(|| self.profiles.get(&port).cloned())
+                    .unwrap_or_else(|| Config {
+                        port: port.clone(),
+                        ..Config::default()
+                    });
+                if state.config.is_none() {
+                    state.config = Some(desired.clone());
+                }
+                if let Some(config) = self.hub.config(&port).cloned()
+                    && same_serial_config(&config, &desired)
+                {
+                    attach.push((id.clone(), port.clone(), desired));
+                }
             }
         }
         for (id, port, config) in attach {

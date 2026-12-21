@@ -5107,6 +5107,7 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "raw-window-handle",
  "reqwest",
  "rustcom-analysis",
  "rustcom-core",

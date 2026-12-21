@@ -30,11 +30,7 @@ impl Desktop {
             SettingsTab::Updates => self.updates_view(cx),
             SettingsTab::Appearance => {
                 use appearance::Mode;
-                let modes = [
-                    (Mode::Dark, "暗黑"),
-                    (Mode::Light, "白色"),
-                    (Mode::Auto, "自动"),
-                ];
+                let modes = [(Mode::Dark, "暗黑"), (Mode::Light, "白色")];
                 let mut options = row();
                 for (i, (mode, label)) in modes.into_iter().enumerate() {
                     options = options.child(Self::button(
@@ -49,7 +45,6 @@ impl Desktop {
                     .gap_3()
                     .child("外观模式")
                     .child(options)
-                    .child(muted("自动模式跟随系统外观。"))
             }
         };
         col()
@@ -277,7 +272,7 @@ impl Desktop {
         col()
             .gap_4()
             .child(div().text_lg().child("接收显示"))
-            .child(muted("全局默认：文本模式下的接收空闲分段阈值与日志时间列格式，后续脚本与全局选项也会集中在这里。"))
+            .child(muted("全局默认：文本与 HEX 模式下的接收空闲分组阈值与日志时间列格式，后续脚本与全局选项也会集中在这里。"))
             .child(
                 row()
                     .items_start()
@@ -320,7 +315,7 @@ impl Desktop {
                 "以时间为准分段：连续 RX 的间隔达到阈值后，下一次读取开始一条新记录。0D0A、CR、LF 仅用于记录内部的换行显示，不拆分记录，也不会产生多余的空壳 RX 行。",
             ))
             .child(muted(
-                "“关闭”表示按每次串口读取分块。该设置可在连接期间修改并立即按缓存重新分组；HEX 与 CSV 始终保留原始读取字节。",
+                "“关闭”表示按每次串口读取分块。该设置同时作用于文本与 HEX 显示并可在连接期间立即重分组；CSV 与原始事件始终保留每次读取字节。",
             ))
             .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
             .child(

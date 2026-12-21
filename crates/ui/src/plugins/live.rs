@@ -80,21 +80,187 @@ impl Desktop {
 
     pub(crate) fn update_plugins(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.bind_plugins();
-        let page = &mut self.plugins;
-        let done = page.poll();
-        if let Some(host) = &mut page.host {
+        let done = self.plugins.poll();
+
+        let mut actions: Vec<(String, u64, rustcom_plugin_host::UiHostAction)> = Vec::new();
+        let mut new_windows: Vec<String> = Vec::new();
+        let mut host = self.plugins.host.take();
+        if let Some(host) = host.as_mut() {
+            let embedded: std::collections::BTreeSet<String> = self
+                .plugins
+                .entries
+                .iter()
+                .filter(|plugin| {
+                    plugin.enabled
+                        && plugin.ui_presentation
+                            == rustcom_plugin_host::UiPresentation::EmbeddedWindow
+                })
+                .map(|plugin| plugin.id.clone())
+                .collect();
             for update in host.drain() {
-                if page
+                let enabled = self
+                    .plugins
                     .entries
                     .iter()
-                    .any(|p| p.enabled && p.id == update.plugin)
+                    .any(|plugin| plugin.enabled && plugin.id == update.plugin);
+                if !enabled {
+                    continue;
+                }
+                let panel_for_ui =
+                    embedded.contains(&update.plugin).then(|| update.panel.clone());
+                self.plugins
+                    .tools
+                    .push(update.plugin.clone(), update.generation, update.panel);
+                if let Some(panel) = panel_for_ui
+                    && host.ui_running(&update.plugin)
                 {
-                    page.tools
-                        .push(update.plugin, update.generation, update.panel);
+                    let _ = host.ui_panel(&update.plugin, &panel);
+                }
+            }
+            for event in host.drain_ui() {
+                changed = true;
+                match event {
+                    rustcom_plugin_host::RuntimeUiEvent::Schema {
+                        plugin,
+                        registration,
+                        schema,
+                    } => {
+                        if self
+                            .plugins
+                            .entries
+                            .iter()
+                            .any(|p| p.enabled && p.id == plugin)
+                        {
+                            self.plugins.ui_runtime.insert((plugin, registration), schema);
+                            self.plugins.ui_runtime_error = None;
+                        }
+                    }
+                    rustcom_plugin_host::RuntimeUiEvent::Window { plugin, handle } => {
+                        if self
+                            .plugins
+                            .entries
+                            .iter()
+                            .any(|p| p.enabled && p.id == plugin)
+                        {
+                            self.plugins
+                                .embedded_handles
+                                .insert(plugin.clone(), handle as isize);
+                            self.plugins.embedded_windows.remove(&plugin);
+                            self.plugins.embedded_rects.remove(&plugin);
+                            self.plugins.embedded_visible.remove(&plugin);
+                            self.plugins.embedded_states.remove(&plugin);
+                            self.plugins.ui_runtime_error = None;
+                            if !new_windows.contains(&plugin) {
+                                new_windows.push(plugin);
+                            }
+                        }
+                    }
+                    rustcom_plugin_host::RuntimeUiEvent::Command {
+                        plugin,
+                        request,
+                        command,
+                        input,
+                    } => {
+                        let enabled = self
+                            .plugins
+                            .entries
+                            .iter()
+                            .any(|p| p.enabled && p.id == plugin);
+                        if enabled {
+                            if let Err(error) =
+                                host.invoke_ui(&plugin, &command, &input, request)
+                            {
+                                let _ = host.ui_command_result(&plugin, request, false, error);
+                            }
+                        } else {
+                            let _ = host.ui_command_result(
+                                &plugin,
+                                request,
+                                false,
+                                "插件未启用".into(),
+                            );
+                        }
+                    }
+                    rustcom_plugin_host::RuntimeUiEvent::HostAction {
+                        plugin,
+                        request,
+                        action,
+                    } => {
+                        let enabled = self
+                            .plugins
+                            .entries
+                            .iter()
+                            .any(|p| p.enabled && p.id == plugin);
+                        if enabled {
+                            actions.push((plugin, request, action));
+                        } else {
+                            let _ = host.ui_host_result(
+                                &plugin,
+                                request,
+                                false,
+                                "插件未启用".into(),
+                            );
+                        }
+                    }
+                    rustcom_plugin_host::RuntimeUiEvent::Error { plugin, message } => {
+                        let embedded = self.plugins.entries.iter().any(|p| {
+                            p.id == plugin
+                                && p.ui_presentation
+                                    == rustcom_plugin_host::UiPresentation::EmbeddedWindow
+                        });
+                        if embedded {
+                            if let Some(window) = self.plugins.embedded_windows.remove(&plugin) {
+                                window.set_visible(false);
+                            }
+                            self.plugins.embedded_handles.remove(&plugin);
+                            self.plugins.embedded_rects.remove(&plugin);
+                            self.plugins.embedded_visible.remove(&plugin);
+                            self.plugins.embedded_states.remove(&plugin);
+                            host.stop_ui(&plugin);
+                        }
+                        if self
+                            .plugins
+                            .entries
+                            .iter()
+                            .any(|p| p.enabled && p.id == plugin)
+                        {
+                            self.plugins.ui_runtime_error = Some(message);
+                        }
+                    }
                 }
             }
         }
-        changed |= page.tools.refresh(std::time::Instant::now());
+        self.plugins.host = host;
+
+        // Replaying retained panels into a freshly registered or restarted window.
+        for id in &new_windows {
+            let sections = self.plugins.tools.sections(id).to_vec();
+            if sections.is_empty() {
+                continue;
+            }
+            if let Some(host) = self.plugins.host.as_ref() {
+                for panel in &sections {
+                    let _ = host.ui_panel(id, panel);
+                }
+            }
+        }
+
+        // Host actions need exclusive access to `Desktop`, so run them once the
+        // host is back inside the page.
+        let mut forced_states = new_windows.clone();
+        for (plugin, request, action) in actions {
+            let (ok, message) = self.apply_embedded_host_action(&plugin, action, cx);
+            let message: String = message.chars().take(512).collect();
+            if let Some(host) = self.plugins.host.as_ref() {
+                let _ = host.ui_host_result(&plugin, request, ok, message);
+            }
+            if !forced_states.contains(&plugin) {
+                forced_states.push(plugin);
+            }
+        }
+        self.refresh_embedded_states(&forced_states);
+
+        changed |= self.plugins.tools.refresh(std::time::Instant::now());
         if changed {
             self.remeasure_annotations();
         }
@@ -105,9 +271,9 @@ impl Desktop {
     }
 
     pub(super) fn remeasure_annotations(&self) {
-        // Recompute only expanded rows. A text block can contain several open lines.
+        // Recompute only expanded rows. A block can contain several open lines.
         for &(seq, _) in &self.hex_rows.0 {
-            if let Ok(index) = self.events.binary_search_by_key(&seq, |e| e.seq) {
+            if let Some(index) = self.find_block_index(seq) {
                 self.hex_scroll.remeasure_items(index..index + 1);
             }
         }

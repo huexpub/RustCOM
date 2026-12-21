@@ -192,13 +192,6 @@ pub fn run() {
                     let view = cx.new(|cx| {
                         let desktop = Desktop::new(w, cx);
                         desktop.appearance.apply(w, cx);
-                        cx.observe_window_appearance(w, |desktop, window, cx| {
-                            if desktop.appearance == appearance::Mode::Auto {
-                                desktop.appearance.apply(window, cx);
-                                cx.notify();
-                            }
-                        })
-                        .detach();
                         desktop
                     });
                     #[cfg(test)]
