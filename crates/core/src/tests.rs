@@ -17,6 +17,69 @@ fn utf8_across_interleaved_reads() {
     assert_eq!(log.events.back().unwrap().text(), "�\0A");
 }
 #[test]
+fn config_char_time_matches_line_settings() {
+    let config = Config {
+        baud: 9600,
+        bits: DataBits::Eight,
+        parity: Parity::None,
+        stop: StopBits::One,
+        ..Default::default()
+    };
+    assert_eq!(config.char_bits(), 10);
+    assert_eq!(config.char_us(), 1042);
+    let config = Config {
+        baud: 115200,
+        bits: DataBits::Eight,
+        parity: Parity::Even,
+        stop: StopBits::Two,
+        ..Default::default()
+    };
+    assert_eq!(config.char_bits(), 12);
+    assert_eq!(config.char_us(), 105);
+    assert_eq!(line_char_us(0, 9600), 0);
+    assert_eq!(line_char_us(10, 0), 0);
+}
+
+#[test]
+fn live_events_capture_char_time_and_transaction_baud() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let config = Config {
+        port: DEMO.into(),
+        baud: 9600,
+        ..Default::default()
+    };
+    let session = Session::open(config).unwrap();
+    wait(&session, |b| b.status == Status::Connected);
+    session.write(b"abcd".to_vec()).unwrap();
+    let batch = wait(&session, |b| b.rx >= 4);
+    let rx = batch.events.iter().find(|e| e.dir == Direction::Rx).unwrap();
+    assert_eq!(rx.char_us(), 1042);
+
+    let mut transaction = session.access().begin("test").unwrap();
+    transaction.set_baud_rate(19200).unwrap();
+    let reply = rt
+        .block_on(transaction.exchange(
+            b"xy".to_vec(),
+            b"xy".to_vec(),
+            Duration::from_secs(1),
+        ))
+        .unwrap();
+    assert_eq!(reply, b"xy");
+    let batch = wait(&session, |b| b.rx >= 6);
+    let rx = batch.events.iter().rev().find(|e| e.dir == Direction::Rx).unwrap();
+    assert_eq!(rx.char_us(), 521);
+    transaction.finish();
+
+    session.write(b"z".to_vec()).unwrap();
+    let batch = wait(&session, |b| b.rx >= 7);
+    let rx = batch.events.iter().rev().find(|e| e.dir == Direction::Rx).unwrap();
+    assert_eq!(rx.char_us(), 1042);
+}
+
+#[test]
 fn burst_preserves_byte_order() {
     let s = Session::open(Config::default()).unwrap();
     wait(&s, |b| b.status == Status::Connected);

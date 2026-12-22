@@ -44,6 +44,37 @@ impl Default for Config {
         }
     }
 }
+impl Config {
+    /// UART bits per character on the wire: start + data + parity + stop.
+    pub fn char_bits(&self) -> u32 {
+        let data = match self.bits {
+            DataBits::Five => 5,
+            DataBits::Six => 6,
+            DataBits::Seven => 7,
+            DataBits::Eight => 8,
+        };
+        let parity = match self.parity {
+            Parity::None => 0,
+            Parity::Odd | Parity::Even => 1,
+        };
+        let stop = match self.stop {
+            StopBits::One => 1,
+            StopBits::Two => 2,
+        };
+        1 + data + parity + stop
+    }
+    /// Estimated wire time of one character in microseconds; 0 when baud is 0.
+    pub fn char_us(&self) -> u32 {
+        line_char_us(self.char_bits(), self.baud)
+    }
+}
+/// Estimated wire time of one UART character in microseconds, rounded up.
+pub fn line_char_us(line_bits: u32, baud: u32) -> u32 {
+    if line_bits == 0 || baud == 0 {
+        return 0;
+    }
+    (u64::from(line_bits) * 1_000_000).div_ceil(u64::from(baud)).min(u64::from(u32::MAX)) as u32
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Opening,
@@ -68,6 +99,8 @@ pub struct Event {
     pub transaction: Option<u64>,
     after_reconnect: bool,
     prefix: Prefix,
+    /// Wire time of one UART character in microseconds at reception; 0 when unknown.
+    char_us: u32,
 }
 
 // Keep at most three unfinished bytes per direction without decoding binary traffic.
@@ -112,6 +145,7 @@ impl Event {
             transaction: None,
             after_reconnect: false,
             prefix: Prefix::default(),
+            char_us: 0,
         }
     }
 
@@ -119,6 +153,22 @@ impl Event {
     pub fn with_timestamp(mut self, timestamp: SystemTime) -> Self {
         self.timestamp = timestamp;
         self
+    }
+
+    /// Wire time of one UART character in microseconds when this event was captured.
+    pub fn char_us(&self) -> u32 {
+        self.char_us
+    }
+
+    /// Attach the wire character time, for replay backfill and tests.
+    pub fn with_char_us(mut self, char_us: u32) -> Self {
+        self.char_us = char_us;
+        self
+    }
+
+    /// Backfill the wire character time on a legacy replay event.
+    pub fn set_char_us(&mut self, char_us: u32) {
+        self.char_us = char_us;
     }
 
     /// Persist the decoder state so playback can start at any event.
@@ -165,6 +215,8 @@ struct Log {
     next: u64,
     rx: u64,
     tx: u64,
+    /// Wire bits per character for this session; 0 when unknown.
+    line_bits: u32,
 }
 impl Log {
     fn new() -> Self {
@@ -179,9 +231,17 @@ impl Log {
             next: 0,
             rx: 0,
             tx: 0,
+            line_bits: 0,
         }
     }
+    fn char_us_at(&self, baud: u32) -> u32 {
+        line_char_us(self.line_bits, baud)
+    }
+    #[cfg(test)]
     fn push(&mut self, dir: Direction, data: &[u8]) {
+        self.push_with_char_us(dir, data, 0);
+    }
+    fn push_with_char_us(&mut self, dir: Direction, data: &[u8], char_us: u32) {
         if self.events.len() == LIMIT {
             self.events.pop_front();
         }
@@ -191,6 +251,7 @@ impl Log {
             transaction: None,
             after_reconnect: std::mem::take(&mut self.boundary),
             prefix: *tail,
+            char_us,
             seq: self.next,
             elapsed: self.start.elapsed(),
             timestamp: SystemTime::now(),

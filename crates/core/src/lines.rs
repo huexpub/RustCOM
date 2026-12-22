@@ -60,9 +60,13 @@ pub enum PushResult {
     Evicted,
 }
 
-/// Time-based segmentation of raw events. RX events less than `idle_ms` apart
-/// form one block; a gap of at least `idle_ms` starts the next block. TX events
-/// are explicit operations and each becomes its own record.
+/// Time-based segmentation of raw events. Consecutive RX events form one block
+/// while the estimated line-idle gap stays below `idle_ms`. An event carries the
+/// wire time of one character so the transfer time of the newly received chunk is
+/// discounted: USB-UART bridges such as CH340/CH343 deliver 32-byte packets, and
+/// a 32-byte packet at 9600 baud takes ~33 ms on the wire. Comparing raw read
+/// completion timestamps alone would mistake that transfer time for idle time.
+/// TX events are explicit operations and each becomes its own record.
 #[derive(Default)]
 pub struct TextBlocks {
     blocks: VecDeque<Block>,
@@ -85,7 +89,14 @@ impl TextBlocks {
                     && dir == Direction::Rx
                     && seq + 1 == event.seq
                     && idle_ms != 0
-                    && event.elapsed.saturating_sub(at) < Duration::from_millis(idle_ms)
+                    && {
+                        // Time spent receiving this chunk on the UART line is not idle.
+                        let wire = Duration::from_micros(
+                            u64::from(event.char_us()) * event.bytes.len() as u64,
+                        );
+                        event.elapsed.saturating_sub(at)
+                            < Duration::from_millis(idle_ms).saturating_add(wire)
+                    }
             });
         if join
             && let Some(last) = self.blocks.back_mut()
@@ -281,6 +292,76 @@ mod tests {
         let result = blocks(&[(0, first), (10, second)], 50);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].text, "中");
+    }
+
+    fn chunks_with_char_us(samples: &[(u64, u64, &[u8], u32)], idle: u64) -> Vec<Block> {
+        let mut text = TextBlocks::default();
+        for &(seq, ms, bytes, char_us) in samples {
+            let event = Event::recorded(seq, Duration::from_millis(ms), Direction::Rx, bytes)
+                .with_char_us(char_us);
+            text.push(&event, idle);
+        }
+        text.blocks.into_iter().collect()
+    }
+
+    #[test]
+    fn usb_packet_transfer_time_does_not_count_as_line_idle() {
+        // 9600 8N1 takes 1042 us per character. An 80-byte reply delivered as
+        // 32 + 32 + 16 byte USB packets completes ~23 ms and ~10 ms apart.
+        let first = [0xFE; 32];
+        let second = [0xA5; 32];
+        let third = [0xB5; 16];
+        let events = [
+            (0, 0, &first[..], 1042),
+            (1, 23, &second[..], 1042),
+            (2, 33, &third[..], 1042),
+        ];
+        let joined = chunks_with_char_us(&events, 20);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].bytes.len(), 80);
+        assert_eq!(joined[0].reads(), 3);
+
+        // Without recorded line timing the old completion-gap rule splits.
+        let legacy: Vec<_> = events
+            .iter()
+            .map(|&(seq, ms, bytes, _)| (seq, ms, bytes, 0))
+            .collect();
+        assert_eq!(chunks_with_char_us(&legacy, 20).len(), 2);
+    }
+
+    #[test]
+    fn wire_time_only_discounts_the_new_chunk_and_keeps_real_idle_gaps() {
+        let head = [0xFE; 32];
+        let tail = [0xB5; 2];
+        // 34-byte frame split as 32 bytes + 2 bytes, 11 ms apart at 9600 8N1.
+        assert_eq!(
+            chunks_with_char_us(&[(0, 0, &head[..], 1042), (1, 11, &tail[..], 1042)], 10).len(),
+            1
+        );
+        // A real idle gap beyond 20 ms + 32 chars * 1042 us (~53.3 ms) starts a new block.
+        assert_eq!(
+            chunks_with_char_us(
+                &[(0, 0, &head[..], 1042), (1, 54, &head[..], 1042)],
+                20
+            )
+            .len(),
+            2
+        );
+        // Unknown timing falls back to the plain idle threshold.
+        assert_eq!(
+            chunks_with_char_us(&[(0, 0, &head[..], 0), (1, 21, &tail[..], 0)], 20).len(),
+            2
+        );
+        // With 2-byte wire time (~2.1 ms), the same 21 ms gap stays within threshold.
+        assert_eq!(
+            chunks_with_char_us(&[(0, 0, &head[..], 1042), (1, 21, &tail[..], 1042)], 20).len(),
+            1
+        );
+        // Idle disabled keeps raw read boundaries.
+        assert_eq!(
+            chunks_with_char_us(&[(0, 0, &head[..], 1042), (1, 1, &tail[..], 1042)], 0).len(),
+            2
+        );
     }
 
     #[test]

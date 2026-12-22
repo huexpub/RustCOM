@@ -37,6 +37,12 @@ struct Record {
     transaction: Option<u64>,
     after_reconnect: bool,
     prefix: Vec<u8>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    char_us: u32,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -69,6 +75,7 @@ impl Record {
             transaction: event.transaction,
             after_reconnect,
             prefix: prefix.to_vec(),
+            char_us: event.char_us(),
         })
     }
 
@@ -83,6 +90,7 @@ impl Record {
         };
         let mut event =
             Event::recorded(self.seq, self.elapsed, dir, self.bytes).with_timestamp(timestamp);
+        event.set_char_us(self.char_us);
         event.owner = self.owner.map(Into::into);
         event.transaction = self.transaction;
         event.restore_playback_context(self.after_reconnect, &self.prefix)?;
@@ -353,7 +361,8 @@ mod tests {
             Direction::Rx,
             [0xad],
         )
-        .with_timestamp(timestamp);
+        .with_timestamp(timestamp)
+        .with_char_us(1042);
         second.restore_playback_context(false, &[0xe4, 0xb8])?;
         let mut tx = Event::recorded(
             second.seq + 1,
@@ -378,12 +387,31 @@ mod tests {
         assert_eq!(rx.text(), "中");
         assert_eq!(rx.elapsed, Duration::from_nanos(123));
         assert_eq!(rx.timestamp, timestamp);
+        assert_eq!(rx.char_us(), 1042);
+        assert!(fs::read_to_string(&path)?.contains("\"char_us\":1042"));
         let tx = &page.events[1];
         assert_eq!(tx.dir, Direction::Tx);
         assert_eq!(&*tx.bytes, &[0, 255]);
         assert_eq!(tx.owner.as_deref(), Some("owner\t1"));
         assert_eq!(tx.transaction, Some(u64::MAX));
         assert!(tx.playback_context().0);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_records_without_char_time_default_to_zero() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.log");
+        fs::write(
+            &path,
+            concat!(
+                "{\"rustcom\":1,\"port\":\"COM1\"}\n",
+                "{\"seq\":7,\"elapsed\":{\"secs\":0,\"nanos\":5000000},\"since_epoch\":{\"secs\":1,\"nanos\":0},\"dir\":\"Rx\",\"bytes\":[254,165],\"owner\":null,\"transaction\":null,\"after_reconnect\":false,\"prefix\":[]}\n"
+            ),
+        )?;
+        let page = load(&path, 0)?;
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].char_us(), 0);
         Ok(())
     }
 

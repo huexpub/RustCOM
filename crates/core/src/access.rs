@@ -347,7 +347,8 @@ impl Access {
         self.deliver(&mut self.log.lock().unwrap(), bytes);
     }
     fn deliver(&self, log: &mut Log, bytes: &[u8]) {
-        log.push(Direction::Rx, bytes);
+        let char_us = log.char_us_at(self.control.lock().unwrap().baud);
+        log.push_with_char_us(Direction::Rx, bytes, char_us);
         if let Some(a) = &log.schedule.active {
             let id = a.id;
             if a.rx
@@ -399,7 +400,8 @@ impl Access {
     }
     pub(super) fn written(&self, job: Job) {
         let mut log = self.log.lock().unwrap();
-        log.push(Direction::Tx, &job.bytes);
+        let char_us = log.char_us_at(self.control.lock().unwrap().baud);
+        log.push_with_char_us(Direction::Tx, &job.bytes, char_us);
         let event = log.events.back_mut().unwrap();
         event.owner = job.owner;
         event.transaction = job.id;

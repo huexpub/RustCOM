@@ -284,7 +284,8 @@ impl Session {
         Self::start(self.config.clone(), self.device.clone(), log)
     }
 
-    fn start(config: Config, device: Option<PortInfo>, capture: Log) -> io::Result<Self> {
+    fn start(config: Config, device: Option<PortInfo>, mut capture: Log) -> io::Result<Self> {
+        capture.line_bits = config.char_bits();
         let retry = capture.boundary;
         let log = Arc::new(Mutex::new(capture));
         let control = Arc::new(Mutex::new(ControlRuntime {

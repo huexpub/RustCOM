@@ -235,7 +235,7 @@ impl Render for Desktop {
                 TitleBar::new().h(px(46.)).bg(rgb(PANEL)).child(
                     row()
                         .size_full()
-                        .px_4()
+                        .pr_4()
                         .gap_4()
                         .bg(rgb(PANEL))
                         .border_b_1()

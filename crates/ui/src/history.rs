@@ -79,6 +79,13 @@ fn filename(path: &std::path::Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
+fn backfill_char_us(events: &mut VecDeque<Event>, fallback: u32) {
+    for event in events {
+        if event.dir == Direction::Rx && event.char_us() == 0 {
+            event.set_char_us(fallback);
+        }
+    }
+}
 impl Desktop {
     pub(super) fn refresh_history(&mut self, cx: &mut Context<Self>) {
         if self.archive.scanning {
@@ -155,10 +162,24 @@ impl Desktop {
         })
         .detach();
     }
-    fn show_chunk(&mut self, path: PathBuf, offsets: Vec<u64>, chunk: capture::Chunk) {
+    /// Saved port profile supplies an approximate character time when replaying
+    /// capture files from before events carried per-read line timing.
+    fn saved_char_us(&self, port: &str) -> u32 {
+        self.profiles
+            .values()
+            .find(|config| uart::same_port(&config.port, port))
+            .or_else(|| uart::same_port(&self.config.port, port).then_some(&self.config))
+            .map(|config| config.char_us())
+            .unwrap_or(0)
+    }
+    fn show_chunk(&mut self, path: PathBuf, offsets: Vec<u64>, mut chunk: capture::Chunk) {
         if chunk.events.is_empty() {
             self.message = "没有完整的收发记录".into();
             return;
+        }
+        let fallback = self.saved_char_us(&chunk.port);
+        if fallback > 0 {
+            backfill_char_us(&mut chunk.events, fallback);
         }
         let replay = self.archive.replay.get_or_insert_with(|| Replay {
             path: PathBuf::new(),
@@ -379,5 +400,23 @@ impl Desktop {
                         }))
                     })),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn legacy_backfill_only_fills_missing_rx_char_time() {
+        let mut events = VecDeque::from([
+            Event::recorded(1, Duration::from_millis(0), Direction::Rx, b"a"),
+            Event::recorded(2, Duration::from_millis(5), Direction::Tx, b"b"),
+            Event::recorded(3, Duration::from_millis(10), Direction::Rx, b"c").with_char_us(521),
+        ]);
+        backfill_char_us(&mut events, 1042);
+        assert_eq!(events[0].char_us(), 1042);
+        assert_eq!(events[1].char_us(), 0);
+        assert_eq!(events[2].char_us(), 521);
     }
 }
