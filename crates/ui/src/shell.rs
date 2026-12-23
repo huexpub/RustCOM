@@ -10,7 +10,10 @@ pub(super) enum NavTarget {
 
 pub(super) fn nav_order_for(plugins: &[rustcom_plugin_host::Plugin]) -> Vec<NavTarget> {
     let mut order = vec![NavTarget::Terminal];
-    for plugin in plugins.iter().filter(|plugin| plugin.enabled) {
+    for plugin in plugins
+        .iter()
+        .filter(|plugin| plugin.enabled && plugin.tab.is_some())
+    {
         order.push(NavTarget::Plugin(plugin.id.clone()));
     }
     order.push(NavTarget::History);
@@ -21,11 +24,9 @@ pub(super) fn nav_order_for(plugins: &[rustcom_plugin_host::Plugin]) -> Vec<NavT
 impl Desktop {
     pub(super) fn navigate(&mut self, mut page: Page, cx: &mut Context<Self>) {
         if let Page::Plugin(id) = &page
-            && !self
-                .plugins
-                .entries
-                .iter()
-                .any(|plugin| plugin.enabled && &plugin.id == id)
+            && !self.plugins.entries.iter().any(|plugin| {
+                plugin.enabled && plugin.tab.is_some() && &plugin.id == id
+            })
         {
             page = Page::Plugins;
         }
@@ -145,13 +146,7 @@ impl Desktop {
                 NavTarget::Plugin(id) => {
                     let plugin = self.plugins.entries.iter().find(|plugin| plugin.id == id);
                     let label = plugin
-                        .map(|plugin| {
-                            if plugin.tab.trim().is_empty() {
-                                plugin.name.clone()
-                            } else {
-                                plugin.tab.clone()
-                            }
-                        })
+                        .and_then(|plugin| plugin.tab.clone())
                         .unwrap_or_else(|| id.clone());
                     let active = self.page == Page::Plugin(id.clone());
                     let target = Page::Plugin(id.clone());
@@ -219,7 +214,7 @@ impl Render for Desktop {
                     !self.archive.replaying() && self.panel == SerialPanel::Expanded,
                     |d| d.child(self.sidebar(cx)),
                 )
-                .child(self.terminal(cx)),
+                .child(self.terminal(window, cx)),
             Page::History => middle.child(self.history(cx)),
             Page::Plugins => middle.child(self.plugin_page(cx)),
             Page::Plugin(id) => middle.child(self.plugin_view(&id, window, cx)),
@@ -308,18 +303,22 @@ impl Render for Desktop {
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .text_size(px(12.))
-                    .child(div().text_color(rgb(GREEN)).child(format!(
-                        "{}RX  {} B",
-                        if self.archive.replaying() {
-                            "实时 "
-                        } else {
-                            ""
-                        },
-                        self.rx
-                    )))
                     .child(
                         div()
-                            .text_color(rgb(BLUE))
+                            .text_color(rgb(appearance::direction_color(Direction::Rx)))
+                            .child(format!(
+                                "{}RX  {} B",
+                                if self.archive.replaying() {
+                                    "实时 "
+                                } else {
+                                    ""
+                                },
+                                self.rx
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(appearance::direction_color(Direction::Tx)))
                             .child(format!("TX  {} B", self.tx)),
                     )
                     .child(muted(format!(

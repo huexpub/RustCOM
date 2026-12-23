@@ -45,11 +45,12 @@ fn main() {
     fs::write("started", b"yes").unwrap();
     let hello = receive(&mut input).unwrap();
     let api = field(&hello, "api").unwrap();
+    let plugin_id = field(&hello, "plugin").unwrap_or("test.stream");
     if std::path::Path::new("slow-start").exists() {
         std::thread::sleep(std::time::Duration::from_millis(5250));
     }
     send(&format!(
-        r#"{{"type":"ready","api":{api},"plugin":"test.stream"}}"#
+        r#"{{"type":"ready","api":{api},"plugin":{plugin_id:?}}}"#
     ));
     let first = receive(&mut input).unwrap();
     let bound = field(&first, "type") == Some("bind");
@@ -58,8 +59,65 @@ fn main() {
     } else {
         first
     };
+    if field(&invoke, "type") == Some("events") {
+        assert!(bound);
+        let mut event = invoke;
+        loop {
+            let id = field(&event, "id").unwrap();
+            send(&format!(
+                r#"{{"type":"view","id":{id},"panel":{{"title":"Observer","rows":[["mode","passive"]],"logs":["seen"]}}}}"#
+            ));
+            let Some(next) = receive(&mut input) else { return };
+            event = next;
+        }
+    }
     let mode = field(&invoke, "input").unwrap_or("echo");
+    let command = field(&invoke, "command").unwrap_or("echo");
     let id = field(&invoke, "id").unwrap().parse::<u64>().unwrap();
+    if command == "page_describe" {
+        assert!(!bound);
+        let payload = r#"{"version":1,"title":"Stream page","description":"test extension","quick_actions":[{"id":"echo","label":"Echo"}],"requests":[{"id":"req","label":"Req","preview":true,"submit_label":"Go","fields":[{"id":"mode","label":"Mode","kind":"text","default":"a"}]}]}"#;
+        send(&format!(
+            "{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}",
+            payload
+        ));
+        return;
+    }
+    if command == "page_preview" {
+        assert!(!bound);
+        let payload = if invoke.contains("bad") {
+            r#"{"version":1,"valid":false,"error":"bad parameter"}"#
+        } else {
+            r#"{"version":1,"valid":true,"title":"Frame","summary":"demo","hex":"01 02 03 04","confirm":"确认写操作？"}"#
+        };
+        send(&format!(
+            "{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}",
+            payload
+        ));
+        return;
+    }
+    if command == "page_execute" || command == "offline_execute" {
+        assert_eq!(bound, command == "page_execute");
+        let payload = r#"{"version":1,"title":"Done","summary":"executed","fields":[{"name":"status","value":"ok"}],"logs":["log line"]}"#;
+        send(&format!(
+            "{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}",
+            payload
+        ));
+        return;
+    }
+    if command == "decode" {
+        assert!(!bound);
+        let payload = if invoke.contains("decode-bad") {
+            "offline"
+        } else {
+            r#"{"version":2,"applicable":true,"title":"Test","summary":"ok","fields":[]}"#
+        };
+        send(&format!(
+            "{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}",
+            payload
+        ));
+        return;
+    }
     #[cfg(windows)]
     if mode == "worker" {
         std::process::Command::new(std::env::current_exe().unwrap())
@@ -73,6 +131,19 @@ fn main() {
         assert!(receive(&mut input).is_none());
         send(&format!(
             r#"{{"type":"result","id":{id},"output":"offline"}}"#
+        ));
+        return;
+    }
+    if mode == "decode" || mode == "decode-bad" {
+        assert!(!bound);
+        let payload = if mode == "decode" {
+            r#"{"version":1,"title":"Test","summary":"ok","fields":[]}"#
+        } else {
+            "offline"
+        };
+        send(&format!(
+            "{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}",
+            payload
         ));
         return;
     }

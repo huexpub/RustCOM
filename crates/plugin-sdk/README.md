@@ -1,7 +1,11 @@
 # rustcom-plugin-sdk
 
 Synchronous client helpers for standalone Rust plugins that speak RustCOM's
-JSON Lines protocol (through API v6) over stdin/stdout.
+JSON Lines protocol (through API v8) over stdin/stdout. Typed helpers cover
+handshake, bind, serial exchange/stream/configure, control lines, panels and
+API v7 runtime UI; API v8 `serial_extensions` commands use the same generic
+`invoke` / `finish` / `error` path together with the types in
+`rustcom-plugin-api`.
 
 The crate depends only on `rustcom-plugin-api` (the wire contract), `serde_json`
 and `hex`. It does not depend on `rustcom-plugin-host`, `rustcom-core`, or the
@@ -54,8 +58,22 @@ within the total command deadline (45 seconds by default).
   `serial.control` capability.)
 - `Client::view(panel)` validates panel bounds and notes, caps command views at
   8, and enforces the 64 KiB JSON Line bound.
+- `Client::ui_init()` / `Client::ui_event()` / `Client::ui_update()` implement the
+  API v7 persistent runtime UI handshake and schema update messages.
 - `Client::finish(output)` / `Client::result(output)` sends `result`.
 - `Client::error(code, message)` sends `error`.
+
+## API v8 extension commands
+
+There is no extension-specific SDK wrapper: `serial_extensions` lifecycle
+commands (`describe`, `preview`, `execute`, `decode`) are ordinary manifest
+commands. Connect with the negotiated API (for example `8`), use `invoke()` or
+`invoke_with_bind()` (for mixed offline/serial plugins), parse
+`Invocation.input` with `rustcom_plugin_api::{SerialExtensionInput,
+SerialDecodeInput}`, serialize `SerialPage` / `SerialPreviewResult` /
+`SerialExecuteResult` / `SerialDecodeResult` to JSON with `serde_json`, and pass
+the string to `finish`. Serial `execute` jobs still use the normal `bind` +
+`exchange` / `read` / `configure` methods through the shared host queue.
 
 All outgoing responses are serialized and checked against the 64 KiB line
 bound (including the newline) before writing. Incoming host lines are read with

@@ -9,8 +9,9 @@ use std::collections::HashSet;
 /// Protocol used by the original offline tools.
 pub const API: u32 = 1;
 /// Highest supported plugin protocol: v2 observe/exchange, v3 control lines, v4 grouped UI and
-/// long commands, v5 streaming reads, v6 transaction configuration, v7 declarative UI schema.
-pub const SERIAL_API: u32 = 7;
+/// long commands, v5 streaming reads, v6 transaction configuration, v7 declarative UI schema,
+/// v8 server-described serial extension pages and preview/execute execution.
+pub const SERIAL_API: u32 = 8;
 pub const MAX_LINE: usize = 64 * 1024;
 /// Plugin manifests can carry bounded declarative UI schemas; package metadata uses the same bound.
 pub const MAX_MANIFEST: usize = 256 * 1024;
@@ -123,7 +124,8 @@ pub struct Manifest {
     /// Ordered page sections. Commands with `group` must reference a declared title.
     #[serde(default)]
     pub groups: Vec<Group>,
-    /// Short label for the dedicated left navigation page. Derived from the name if omitted.
+    /// Short label for the plugin's dedicated navigation page. Omitting `tab`
+    /// creates no own page, which is used by extension-only plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
     #[serde(
@@ -156,21 +158,8 @@ fn text_ok(s: &str, max: usize) -> bool {
     s.chars().count() <= max && !s.chars().any(char::is_control)
 }
 impl Manifest {
-    pub fn tab_label(&self) -> String {
-        if let Some(tab) = &self.tab {
-            return tab.clone();
-        }
-        let first = self
-            .name
-            .split(|c: char| c.is_whitespace() || c == '·' || c == '/')
-            .next()
-            .unwrap_or(&self.id);
-        let short: String = first.chars().take(8).collect();
-        if short.is_empty() {
-            self.id.clone()
-        } else {
-            short
-        }
+    pub fn tab_label(&self) -> Option<&str> {
+        self.tab.as_deref()
     }
     pub fn protocol(&self) -> u32 {
         self.api_max.min(SERIAL_API)
@@ -879,7 +868,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(old.protocol(), 2);
-        assert_eq!(old.tab_label(), "Old");
+        assert_eq!(old.tab_label(), None);
         assert!(old.validate().is_ok());
         let bind = serde_json::to_string(&Request::Bind {
             generation: 1,

@@ -1,5 +1,99 @@
 use super::*;
 
+struct TxResize;
+
+impl Render for TxResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn clamp_tx_height(height: Pixels, viewport_height: Pixels) -> Pixels {
+    let max = (viewport_height.as_f32() * TX_MAX_VIEWPORT_FRACTION).max(TX_MIN_HEIGHT);
+    height.clamp(px(TX_MIN_HEIGHT), px(max))
+}
+
+fn composer_stats(value: &str, hex: bool, ending: &str) -> String {
+    let lines = if value.is_empty() {
+        0
+    } else {
+        value.split('\n').count()
+    };
+    match uart::encode(value, hex, ending) {
+        Ok(bytes) if lines > 1 => format!("{} B · {} 行", bytes.len(), lines),
+        Ok(bytes) => format!("{} B", bytes.len()),
+        Err(_) => "HEX 待完成".into(),
+    }
+}
+
+pub(super) fn format_hex_input(raw: &str) -> String {
+    let digits: Vec<u8> = raw
+        .bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .map(|b| b.to_ascii_uppercase())
+        .collect();
+    let mut formatted = String::with_capacity(digits.len() + digits.len() / 2);
+    for (i, digit) in digits.iter().enumerate() {
+        if i > 0 && i % 2 == 0 {
+            formatted.push(' ');
+        }
+        formatted.push(*digit as char);
+    }
+    formatted
+}
+
+fn hex_digits_before(raw: &str, offset: usize) -> usize {
+    raw.as_bytes()[..offset.min(raw.len())]
+        .iter()
+        .filter(|b| b.is_ascii_hexdigit())
+        .count()
+}
+
+fn hex_caret_offset(formatted: &str, digits_before: usize) -> usize {
+    let total = formatted
+        .bytes()
+        .filter(|b| b.is_ascii_hexdigit())
+        .count();
+    let digits = digits_before.min(total);
+    if digits == 0 {
+        return 0;
+    }
+    if digits == total {
+        return formatted.len();
+    }
+    let groups = digits / 2;
+    if digits % 2 == 0 {
+        3 * groups - 1
+    } else {
+        3 * groups + 1
+    }
+}
+
+/// Normalize hex-mode input into uppercase byte pairs separated by one space,
+/// mapping the current selection into the formatted text.
+pub(super) fn normalized_hex_edit(
+    raw: &str,
+    selection: std::ops::Range<usize>,
+) -> Option<(String, std::ops::Range<usize>)> {
+    let formatted = format_hex_input(raw);
+    if formatted.as_str() == raw {
+        return None;
+    }
+    let start = hex_digits_before(raw, selection.start);
+    let end = hex_digits_before(raw, selection.end);
+    let range = hex_caret_offset(&formatted, start)..hex_caret_offset(&formatted, end);
+    Some((formatted, range))
+}
+
+fn toolbar_separator() -> Div {
+    div()
+        .w(px(1.))
+        .h(px(13.))
+        .flex_shrink_0()
+        .mx(px(2.))
+        .bg(rgb(LINE))
+}
+
 impl Desktop {
     pub(super) fn set_idle(&mut self, ms: u64) {
         self.idle_ms = ms;
@@ -65,7 +159,7 @@ impl Desktop {
         let merged_reads = self.binary.then(|| record.reads());
         let time_width = self.log_time_width();
         let rx = dir == Direction::Rx;
-        let color = if rx { GREEN } else { BLUE };
+        let color = appearance::direction_color(dir);
         let mut body = col()
             .id((
                 "record",
@@ -83,6 +177,7 @@ impl Desktop {
             let painted = block.and_then(|b| self.colors.line(b, line));
             let text = painted.map_or(text, |p| p.text.clone());
             let open = expanded.0.contains(&(seq, line));
+            let line_len = raw.len();
             let mut item = col().id(("line", line)).w_full().child(
                 row()
                     .id("toggle")
@@ -131,7 +226,9 @@ impl Desktop {
                         d.child(muted(format!("{} B", bytes.len())).flex_shrink_0())
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.toggle_detail(seq, line);
+                        if s.toggle_detail(seq, line) {
+                            s.request_decode(seq, line, offset, line_len, false);
+                        }
                         cx.notify();
                     })),
             );
@@ -218,7 +315,9 @@ impl Desktop {
                                         "collapse",
                                         "收起",
                                         false,
-                                        move |s, _, _| s.toggle_detail(seq, line),
+                                        move |s, _, _| {
+                                            s.toggle_detail(seq, line);
+                                        },
                                     )
                                     .px_2()
                                     .h(px(24.))
@@ -230,10 +329,18 @@ impl Desktop {
                                 .w_full()
                                 .text_size(px(13.))
                                 .whitespace_normal()
-                                .child(self.marked_hex(record, encoded)),
+                                .child(self.marked_hex(
+                                    record,
+                                    encoded,
+                                    self.plugins.decode_highlight_span((seq, line)),
+                                )),
                         )
                         .when_some(source, |d, s| d.child(muted(s)))
-                        .children(self.annotation(seq, offset, raw.len())),
+                        .children(self.annotation(seq, offset, raw.len()))
+                        .when_some(
+                            self.decode_detail((seq, line), raw, cx),
+                            |d, decode| d.child(decode),
+                        ),
                 );
             }
             item
@@ -271,33 +378,60 @@ impl Desktop {
         }
         body.into_any_element()
     }
-    pub(super) fn terminal(&self, cx: &Context<Self>) -> Div {
+    fn composer_tool_button(
+        cx: &Context<Self>,
+        id: &'static str,
+        icon_name: &'static str,
+        selected: bool,
+        enabled: bool,
+        tooltip: impl Into<SharedString>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let tooltip = tooltip.into();
+        let base = div()
+            .id(id)
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .when(selected, |d| d.bg(rgb(0x2b4028)))
+            .child(icon(icon_name).size(px(14.)).text_color(rgb(if !enabled {
+                0x667382
+            } else if selected {
+                GREEN
+            } else {
+                TEXT
+            })))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx));
+        if enabled {
+            let hover_bg = if selected { 0x34472e } else { 0x222832 };
+            base.cursor_pointer()
+                .hover(move |d| d.bg(rgb(hover_bg)))
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    action(s, window, cx);
+                    cx.notify();
+                }))
+        } else {
+            base.opacity(0.5)
+        }
+    }
+
+    /// Reserved trailing slot for plugin-injected toolbar icons. Plugin actions
+    /// can add their own buttons and tooltips to the same horizontal toolbar.
+    fn composer_plugin_actions(&self, _cx: &Context<Self>) -> Vec<Div> {
+        Vec::new()
+    }
+
+    pub(super) fn terminal(&self, window: &Window, cx: &Context<Self>) -> Div {
         let live = !self.archive.replaying();
         let record = self.record_enabled();
-        let expanded = self.panel == SerialPanel::Expanded;
         let controls = row()
             .flex_wrap()
             .gap_1()
             .p_3()
             .border_b_1()
             .border_color(rgb(LINE))
-            .when(live, |d| {
-                d.child(
-                    Self::button(
-                        cx,
-                        "serial-panel",
-                        if expanded {
-                            "收起参数"
-                        } else {
-                            "展开参数"
-                        },
-                        false,
-                        |s, _, _| s.panel.toggle(),
-                    )
-                    .px_2(),
-                )
-            })
-            .when(live && !expanded, |d| d.child(self.connection_button(cx)))
             .child(Self::button(
                 cx,
                 "text",
@@ -319,17 +453,9 @@ impl Desktop {
                 }
             }))
             .when(live, |d| {
-                d.child(
-                    Self::button(cx, "record", "记录", record, |s, _, _| {
-                        s.toggle_recording()
-                    })
-                    .bg(gpui::rgb(if record { 0x632732 } else { 0x000000 }))
-                    .text_color(gpui::rgb(if record {
-                        0xffb5be
-                    } else {
-                        0xffffff
-                    })),
-                )
+                d.child(Self::button(cx, "record", "记录", record, |s, _, _| {
+                    s.toggle_recording()
+                }))
             })
             .child(muted(if self.idle_ms == 0 {
                 "按读取分块".to_string()
@@ -391,6 +517,7 @@ impl Desktop {
         let mut main = col()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .when(!live, |d| d.child(self.replay_controls(cx)))
             .child(controls)
             .when(self.export_menu, |d| d.child(self.export_choices(cx)));
@@ -416,6 +543,7 @@ impl Desktop {
                 col()
                     .relative()
                     .flex_1()
+                    .min_h_0()
                     .items_center()
                     .justify_center()
                     .gap_3()
@@ -462,119 +590,290 @@ impl Desktop {
         }
         let connected = self.status == Status::Connected && !self.closing;
         let rts_auto = connected && self.config.flow == FlowControl::Hardware;
-        let dtr_label = if connected {
-            format!("DTR {}", if self.dtr { "高" } else { "低" })
+        let tx_height = clamp_tx_height(self.tx_height, window.viewport_size().height);
+        let input_value = self.input.read(cx).value();
+        let stats = composer_stats(
+            &input_value,
+            self.tx_hex,
+            END.get(self.ending).map_or("", |ending| ending.1),
+        );
+        let splitter = div()
+            .id("tx-splitter")
+            .flex()
+            .justify_center()
+            .items_center()
+            .h(px(5.))
+            .w_full()
+            .flex_shrink_0()
+            .cursor_row_resize()
+            .bg(rgb(LINE))
+            .hover(|d| d.bg(rgb(GREEN)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    s.tx_resize_origin = Some((
+                        event.position.y,
+                        clamp_tx_height(s.tx_height, window.viewport_size().height),
+                    ));
+                    cx.notify();
+                }),
+            )
+            .on_drag(TxResize, |_, _, _, cx| cx.new(|_| TxResize))
+            .on_drag_move(
+                cx.listener(|s, event: &DragMoveEvent<TxResize>, window, cx| {
+                    let Some((start_y, start_height)) = s.tx_resize_origin else {
+                        return;
+                    };
+                    let next = start_height + (start_y - event.event.position.y);
+                    s.tx_height = clamp_tx_height(next, window.viewport_size().height);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(34.))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(rgb(0x667382)),
+            );
+        let dtr_high = connected && self.dtr;
+        let rts_high = connected && self.rts;
+        let dtr_tip = if !connected {
+            "DTR · 未连接".to_string()
+        } else if dtr_high {
+            "DTR · 高电平（点击切换）".to_string()
         } else {
-            "DTR —".to_string()
+            "DTR · 低电平（点击切换）".to_string()
         };
-        let rts_label = if !connected {
-            "RTS —".to_string()
+        let rts_tip = if !connected {
+            "RTS · 未连接".to_string()
         } else if rts_auto {
-            "RTS 自动".to_string()
+            "RTS · 自动（RTS/CTS）".to_string()
+        } else if rts_high {
+            "RTS · 高电平（点击切换）".to_string()
         } else {
-            format!("RTS {}", if self.rts { "高" } else { "低" })
+            "RTS · 低电平（点击切换）".to_string()
         };
+        let plugin_actions = self.composer_plugin_actions(cx);
+        let mut toolbar = row()
+            .gap(px(2.))
+            .items_center()
+            .px(px(4.))
+            .py(px(2.))
+            .rounded_lg()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(LINE))
+            .shadow_md()
+            .child(Self::composer_tool_button(
+                cx,
+                "tx-encoding-utf8",
+                "type",
+                !self.tx_hex,
+                true,
+                "UTF-8 文本",
+                |s, window, cx| s.set_tx_hex(false, window, cx),
+            ))
+            .child(Self::composer_tool_button(
+                cx,
+                "tx-encoding-hex",
+                "binary",
+                self.tx_hex,
+                true,
+                "HEX 字节",
+                |s, window, cx| s.set_tx_hex(true, window, cx),
+            ))
+            .child(toolbar_separator());
+        let ending_ids = [
+            "tx-ending-none",
+            "tx-ending-lf",
+            "tx-ending-cr",
+            "tx-ending-crlf",
+        ];
+        let ending_icons = [
+            "ban",
+            "arrow-down-to-line",
+            "arrow-left-to-line",
+            "corner-down-left",
+        ];
+        let ending_tips = [
+            "行尾：无（不追加）",
+            "行尾：LF（\\n）",
+            "行尾：CR（\\r）",
+            "行尾：CRLF（\\r\\n）",
+        ];
+        for i in 0..END.len() {
+            toolbar = toolbar.child(Self::composer_tool_button(
+                cx,
+                ending_ids[i],
+                ending_icons[i],
+                i == self.ending,
+                true,
+                ending_tips[i],
+                move |s, _, _| s.ending = i,
+            ));
+        }
+        toolbar = toolbar
+            .child(toolbar_separator())
+            .child(Self::composer_tool_button(
+                cx,
+                "tx-line-dtr",
+                "power",
+                dtr_high,
+                connected,
+                dtr_tip,
+                |s, _, _| s.set_control(uart::ControlLine::Dtr, !s.dtr),
+            ))
+            .child(Self::composer_tool_button(
+                cx,
+                "tx-line-rts",
+                "radio-tower",
+                rts_high || rts_auto,
+                connected && !rts_auto,
+                rts_tip,
+                |s, _, _| s.set_control(uart::ControlLine::Rts, !s.rts),
+            ));
+        if !plugin_actions.is_empty() {
+            toolbar = toolbar
+                .child(toolbar_separator())
+                .child(row().gap(px(2.)).children(plugin_actions));
+        }
+        toolbar = toolbar
+            .child(toolbar_separator())
+            .child(
+                muted(stats)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(2.))
+                    .text_size(px(12.)),
+            )
+            .child(
+                Self::button(cx, "send", "发送 ↵", true, |s, window, cx| {
+                    s.send_from_ui(window, cx)
+                })
+                .w(px(64.))
+                .h(px(24.))
+                .px_2()
+                .text_size(px(12.))
+                .bg(rgb(GREEN))
+                .text_color(rgb(BG))
+                .tooltip(|window, cx| Tooltip::new("发送（Enter）").build(window, cx)),
+            );
+        let toolbar_row = row().w_full().flex_shrink_0().justify_start().child(toolbar);
+        let editor = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                Textarea::new(&self.input)
+                    .appearance(false)
+                    .bordered(false)
+                    .size_full()
+                    .font_family("Consolas")
+                    .text_size(px(13.)),
+            );
+        let composer = col()
+            .flex_1()
+            .min_h_0()
+            .px_3()
+            .pt(px(6.))
+            .pb(px(8.))
+            .gap(px(6.))
+            .bg(rgb(PANEL))
+            .child(toolbar_row)
+            .child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .flex_shrink_0()
+                            .pt(px(3.))
+                            .font_family("Consolas")
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if connected { GREEN } else { DIM }))
+                            .child(">"),
+                    )
+                    .child(editor),
+            );
         main.child(
             col()
-                .p_3()
-                .gap_2()
-                .border_t_1()
-                .border_color(rgb(LINE))
+                .h(tx_height)
+                .w_full()
+                .flex_shrink_0()
+                .overflow_hidden()
                 .bg(rgb(PANEL))
-                .child(
-                    row()
-                        .flex_wrap()
-                        .gap_3()
-                        .child(
-                            row().gap_2().child(muted("编码")).child(
-                                row()
-                                    .gap_1()
-                                    .p_1()
-                                    .rounded_md()
-                                    .bg(rgb(0x11161c))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
-                                    .child(Self::segment(
-                                        cx,
-                                        "tx-text",
-                                        "UTF-8",
-                                        !self.tx_hex,
-                                        true,
-                                        |s, _, _| s.tx_hex = false,
-                                    ))
-                                    .child(Self::segment(
-                                        cx,
-                                        "tx-hex",
-                                        "HEX",
-                                        self.tx_hex,
-                                        true,
-                                        |s, _, _| {
-                                            s.tx_hex = true;
-                                            s.ending = 0
-                                        },
-                                    )),
-                            ),
-                        )
-                        .child(
-                            row().gap_2().child(muted("控制线")).child(
-                                row()
-                                    .gap_1()
-                                    .p_1()
-                                    .rounded_md()
-                                    .bg(rgb(0x11161c))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
-                                    .child(Self::segment(
-                                        cx,
-                                        "tx-dtr",
-                                        dtr_label,
-                                        connected && self.dtr,
-                                        connected,
-                                        |s, _, _| s.set_control(uart::ControlLine::Dtr, !s.dtr),
-                                    ))
-                                    .child(Self::segment(
-                                        cx,
-                                        "tx-rts",
-                                        rts_label,
-                                        connected && !rts_auto && self.rts,
-                                        connected && !rts_auto,
-                                        |s, _, _| s.set_control(uart::ControlLine::Rts, !s.rts),
-                                    )),
-                            ),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            row().gap_2().child(muted("行尾")).child(
-                                row()
-                                    .gap_1()
-                                    .p_1()
-                                    .rounded_md()
-                                    .bg(rgb(0x11161c))
-                                    .border_1()
-                                    .border_color(rgb(LINE))
-                                    .children(END.iter().enumerate().map(|(i, (name, _))| {
-                                        Self::segment(
-                                            cx,
-                                            ("end", i),
-                                            *name,
-                                            i == self.ending,
-                                            true,
-                                            move |s, _, _| s.ending = i,
-                                        )
-                                    })),
-                            ),
-                        ),
-                )
-                .child(
-                    row()
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
-                        .child(
-                            Self::button(cx, "send", "发送", true, |s, _, cx| s.send(cx))
-                                .w(px(82.))
-                                .bg(rgb(GREEN))
-                                .text_color(rgb(BG)),
-                        ),
-                ),
+                .child(splitter)
+                .child(composer),
         )
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::{clamp_tx_height, composer_stats, format_hex_input, normalized_hex_edit};
+    use crate::assets::AppAssets;
+    use gpui::{AssetSource as _, px};
+
+    #[test]
+    fn composer_stats_tracks_payload_lines_and_pending_hex() {
+        assert_eq!(composer_stats("", false, ""), "0 B");
+        assert_eq!(composer_stats("", false, "\n"), "1 B");
+        assert_eq!(composer_stats("AT\nOK", false, "\r\n"), "7 B · 2 行");
+        assert_eq!(composer_stats("01 03\n00 00", true, ""), "4 B · 2 行");
+        assert_eq!(composer_stats("00 00", true, ""), "2 B");
+        assert_eq!(composer_stats("0G", true, ""), "HEX 待完成");
+    }
+
+    #[test]
+    fn hex_input_formats_strict_spaced_bytes_and_maps_caret() {
+        assert_eq!(format_hex_input(""), "");
+        assert_eq!(format_hex_input("0"), "0");
+        assert_eq!(format_hex_input("000"), "00 0");
+        assert_eq!(format_hex_input("0000"), "00 00");
+        assert_eq!(format_hex_input("0G0f-11"), "00 F1 1");
+        assert_eq!(format_hex_input("01 03\n00 00"), "01 03 00 00");
+        assert_eq!(format_hex_input("---"), "");
+        assert_eq!(normalized_hex_edit("0000", 4..4).unwrap(), ("00 00".into(), 5..5));
+        assert_eq!(normalized_hex_edit("000", 1..1).unwrap(), ("00 0".into(), 1..1));
+        assert_eq!(normalized_hex_edit("000", 2..2).unwrap(), ("00 0".into(), 2..2));
+        assert_eq!(normalized_hex_edit("000", 3..3).unwrap(), ("00 0".into(), 4..4));
+        assert_eq!(normalized_hex_edit("00-ff", 5..5).unwrap(), ("00 FF".into(), 5..5));
+        assert_eq!(normalized_hex_edit("00 00", 5..5), None);
+        assert!(normalized_hex_edit("---", 3..3).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn tx_height_clamps_to_both_pane_bounds() {
+        let viewport = px(760.);
+        assert_eq!(clamp_tx_height(px(20.), viewport).as_f32(), 118.);
+        assert_eq!(clamp_tx_height(px(300.), viewport).as_f32(), 300.);
+        assert!((clamp_tx_height(px(2000.), viewport).as_f32() - 760. * 0.62).abs() < 0.01);
+        assert_eq!(clamp_tx_height(px(2000.), px(100.)).as_f32(), 118.);
+    }
+
+    #[test]
+    fn composer_toolbar_icons_are_available() {
+        for icon in [
+            "type",
+            "binary",
+            "ban",
+            "arrow-down-to-line",
+            "arrow-left-to-line",
+            "corner-down-left",
+            "power",
+            "radio-tower",
+        ] {
+            let path = format!("icons/{icon}.svg");
+            assert!(
+                AppAssets.load(&path).is_ok_and(|asset| asset.is_some()),
+                "missing {path}"
+            );
+        }
     }
 }

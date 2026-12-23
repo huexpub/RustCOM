@@ -47,7 +47,7 @@ fn plugin(
         enabled,
         commands,
         capabilities: capabilities.iter().map(|c| (*c).into()).collect(),
-        tab: name.into(),
+        tab: Some(name.into()),
         groups,
     }
 }
@@ -433,7 +433,16 @@ fn nav_order_places_enabled_plugin_tabs_after_terminal() {
         &["command"],
     );
     let crc = plugin("test.crc", "CRC-16", true, vec![], vec![], &["command"]);
-    let order = crate::shell::nav_order_for(&[disabled, device, crc]);
+    let mut extension_only = plugin(
+        "test.extension-only",
+        "仅扩展页",
+        true,
+        vec![],
+        vec![],
+        &["command"],
+    );
+    extension_only.tab = None;
+    let order = crate::shell::nav_order_for(&[disabled, extension_only, device, crc]);
     assert_eq!(
         order,
         vec![
@@ -629,7 +638,11 @@ impl Desktop {
                                     assert_eq!(s.device.associations.len(), 1);
                                     assert_eq!(s.device.associations[0].title, "回环测试设备");
                                     assert_eq!(s.device.associations[0].evidence, "RX 日志特征");
-                                    assert_eq!(s.plugins.active_extension(), Some("test.extension"));
+                                    assert_eq!(s.plugins.active_extension(), None);
+                                    assert!(s
+                                        .plugins
+                                        .detected_extensions()
+                                        .contains(&"test.extension"));
                                     assert!(s.smoke_extensions_open());
                                 }
                                 s.block_scroll.scroll_to(ListOffset {
@@ -845,7 +858,7 @@ impl Desktop {
                                         s.enabled_plugin_tabs()
                                             .iter()
                                             .any(|(id, label)| id == "rustcom.crc16"
-                                                && label == &crc.tab)
+                                                && Some(label.as_str()) == crc.tab.as_deref())
                                     );
                                 }
                                 assert!(s.page == Page::Plugins);

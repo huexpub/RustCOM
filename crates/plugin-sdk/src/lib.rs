@@ -1,5 +1,7 @@
 //! Synchronous JSON Lines client helpers for independent RustCOM plugin
-//! executables (protocol API through v7).
+//! executables (protocol API through v8; typed helpers through serial/configure
+//! helpers and API v7 runtime UI; API v8 extension commands use generic
+//! `invoke` / `finish` / `error`).
 //!
 //! The SDK depends only on [`rustcom_plugin_api`] (wire contract) and framing
 //! primitives. It never links the host, UI, or serial core. Transport framing

@@ -30,12 +30,23 @@ impl Retry {
     }
 }
 
+const TX_PLACEHOLDER_TEXT: &str = "输入发送内容，Enter 发送，Shift+Enter 换行";
+const TX_PLACEHOLDER_HEX: &str = "输入 HEX 字节，例如 01 03 00 00，Enter 发送";
+
 impl Desktop {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入要发送的数据，按 Enter 发送"));
         let (preferences, warning) = preferences::Store::load();
         let initial = preferences.saved.clone();
+        let placeholder = if initial.tx_hex {
+            TX_PLACEHOLDER_HEX
+        } else {
+            TX_PLACEHOLDER_TEXT
+        };
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(placeholder)
+                .submit_on_enter(true)
+        });
         let mut updates = updates::Center::default();
         updates.automatic = initial.auto_updates;
         let initial_filter = initial.port_filter;
@@ -58,12 +69,25 @@ impl Desktop {
         filter_exclude.update(cx, |input, cx| {
             input.set_value(initial_filter.exclude.clone(), window, cx)
         });
-        cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) && this.page == Page::Terminal {
-                this.send(cx);
-                cx.notify()
-            }
-        })
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
+                    shift: false, ..
+                } if this.page == Page::Terminal => {
+                    this.send_from_ui(window, cx);
+                    cx.notify();
+                }
+                InputEvent::Change if this.page == Page::Terminal => {
+                    if this.tx_hex {
+                        this.normalize_hex_input(window, cx);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
         .detach();
         cx.subscribe(&filter_include, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -143,6 +167,8 @@ impl Desktop {
             binary: initial.binary,
             tx_hex: initial.tx_hex,
             ending: initial.ending,
+            tx_height: px(initial.tx_height),
+            tx_resize_origin: None,
             dtr: false,
             rts: false,
             hex_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
@@ -222,6 +248,7 @@ impl Desktop {
         self.minimap.rebuild(self.blocks.blocks());
         self.block_scroll.reset(self.blocks.blocks().len());
         self.hex_scroll.reset(self.blocks.blocks().len());
+        self.clear_decodes();
     }
     pub(super) fn ingest_block(&mut self, event: &Event) {
         let old_len = self.blocks.blocks().len();
@@ -261,10 +288,10 @@ impl Desktop {
                 .map(|_| insert - 1),
         }
     }
-    pub(super) fn toggle_detail(&mut self, seq: u64, line: usize) {
+    pub(super) fn toggle_detail(&mut self, seq: u64, line: usize) -> bool {
         // Resolve by sequence again because live reception may have evicted earlier rows.
         let Some(index) = self.find_block_index(seq) else {
-            return;
+            return false;
         };
         let key_seq = self.blocks.blocks()[index].seq;
         let (rows, scroll) = if self.binary {
@@ -272,15 +299,19 @@ impl Desktop {
         } else {
             (&mut self.text_rows, &self.block_scroll)
         };
-        if !rows.0.insert((key_seq, line)) {
+        let opened = if !rows.0.insert((key_seq, line)) {
             rows.0.remove(&(key_seq, line));
-        }
+            false
+        } else {
+            true
+        };
         scroll.remeasure_items(index..index + 1);
         if !self.binary
             && let Ok(i) = self.find.rows.binary_search(&(key_seq, line))
         {
             self.find.scroll.remeasure_items(i..i + 1);
         }
+        opened
     }
 
     pub(super) fn clear_log(&mut self) {
@@ -293,6 +324,7 @@ impl Desktop {
         self.hex_scroll.reset(0);
         self.text_rows.0.clear();
         self.hex_rows.0.clear();
+        self.clear_decodes();
     }
     pub(super) fn sync_device_state(&mut self, cx: &mut Context<Self>) {
         let busy = self.plugins.busy;
@@ -623,19 +655,88 @@ impl Desktop {
             self.message = format!("已取消 {count} 条人工待发数据");
         }
     }
+    #[cfg(test)]
     pub(super) fn send(&mut self, cx: &mut Context<Self>) {
+        self.send_with(None, cx);
+    }
+
+    pub(super) fn send_from_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_with(Some(window), cx);
+    }
+
+    pub(super) fn set_tx_hex(&mut self, hex: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.tx_hex != hex;
+        self.tx_hex = hex;
+        if hex {
+            self.ending = 0;
+        }
+        if !changed {
+            return;
+        }
+        let placeholder = if hex {
+            TX_PLACEHOLDER_HEX
+        } else {
+            TX_PLACEHOLDER_TEXT
+        };
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            if hex {
+                let value = input.value();
+                let selection = input.selected_range();
+                if let Some((formatted, range)) =
+                    crate::terminal::normalized_hex_edit(&value, selection)
+                {
+                    input.set_value(formatted, window, cx);
+                    input.set_selected_range(range, cx);
+                }
+            }
+        });
+    }
+
+    fn normalize_hex_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (value, selection) = {
+            let input = self.input.read(cx);
+            (input.value(), input.selected_range())
+        };
+        if let Some((formatted, range)) =
+            crate::terminal::normalized_hex_edit(&value, selection)
+        {
+            self.input.update(cx, |input, cx| {
+                input.set_value(formatted, window, cx);
+                input.set_selected_range(range, cx);
+            });
+        }
+    }
+
+    fn send_with(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.archive.replaying() {
             return;
         }
         let value = self.input.read(cx).value();
-        let result = uart::encode(&value, self.tx_hex, END[self.ending].1).and_then(|data| {
-            self.terminal_session().ok_or("请先连接串口")?.write(data)?;
-            if let Some(session) = self.terminal_session() {
-                self.pending = session.pending();
+        let result = uart::encode(&value, self.tx_hex, END[self.ending].1)
+            .and_then(|data| self.transmit_bytes(data));
+        match result {
+            Ok(()) => {
+                self.message.clear();
+                if let Some(window) = window {
+                    self.input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
             }
-            Ok(())
-        });
-        self.message = result.err().unwrap_or_default()
+            Err(error) => self.message = error,
+        }
+    }
+
+    /// Transport seam for TX. Only the active serial session is wired today;
+    /// TCP/UDP transports can dispatch the same encoded bytes here later.
+    fn transmit_bytes(&mut self, data: Vec<u8>) -> Result<(), String> {
+        self.terminal_session()
+            .ok_or("请先连接串口")?
+            .write(data)?;
+        if let Some(session) = self.terminal_session() {
+            self.pending = session.pending();
+        }
+        Ok(())
     }
 }
 

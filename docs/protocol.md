@@ -2,14 +2,14 @@
 
 [文档目录](README.md) · [编写插件](plugin-guide.md) · [更新与分发](updates.md)
 
-RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON，以 `\n` 结束，写完立即刷新。标准输出只承载协议，标准错误用于诊断。本文描述 API v1–v7、串口事务、面板、声明式插件 UI 和 `serial_extensions` 的实际约定；类型定义可从 [`crates/plugin-api`](../crates/plugin-api/src/lib.rs) 获取。
+RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON，以 `\n` 结束，写完立即刷新。标准输出只承载协议，标准错误用于诊断。本文描述 API v1–v8、串口事务、面板、声明式插件 UI 和 `serial_extensions` 的实际约定；类型定义可从 [`crates/plugin-api`](../crates/plugin-api/src/lib.rs) 获取。
 
 ## 基础约定
 
 - 每行消息包含换行符最多 **65,536 字节**，超长、未换行、非法 JSON、未知字段或多余消息均拒绝。
-- `invoke.input` 最大 **8,192 字节**。有 `fields` 的命令传 JSON 对象字符串；没有字段的离线命令使用插件页 HEX 输入；没有字段的串口命令传空字符串。
+- `invoke.input` 最大 **8,192 字节**。普通命令有 `fields` 时传字段值组成的 JSON 对象字符串；没有字段的普通离线命令使用插件页共享 HEX 输入；没有字段的普通串口命令传空字符串。`serial_extensions` 命令由宿主按角色传参：`describe` 传空字符串，`preview`/`execute` 传 `SerialExtensionInput` JSON，`decode` 传 `SerialDecodeInput` JSON。
 - 请求消息带 `id`（宿主分配的 `u64`），插件的回复必须使用同一 `id`。插件每次只处理一个活动调用。
-- `hello/ready` 的 `api` 必须等于清单协商版本 `min(api_max, 7)`，`plugin` 必须等于清单 `id`。
+- `hello/ready` 的 `api` 必须等于清单协商版本 `min(api_max, 8)`，`plugin` 必须等于清单 `id`。
 - 插件进程以当前用户权限运行；宿主不把真实 COM 系统句柄传给插件，只通过绑定后的协议请求代理串口操作。
 - 串口调用成功以 `result` 结束，业务失败以 `error` 结束，随后进程以状态 0 退出；协议或链路错误通常由 SDK 报错并让进程非零退出。
 
@@ -24,8 +24,9 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 | 5 | 流式 `read(max_bytes, timeout_ms)` 与 `serial.stream` 能力 | 同上，流式操作每次调用最多 262,144 次；可选 `quiet_ms` 静默窗口 |
 | 6 | 共享 FIFO 票据、`configure`/`configured`、`serial.configure` | 握手启动额度 30 秒，命令默认 45 秒；等待票据额度 `min(命令期限, 30 秒)`，取得事务后执行阶段再计命令期限 |
 | 7 | 声明式插件 UI Schema、`contributes`、`ui`/`ui.runtime`、`ui_init`/`ui_event`/`ui_update`；插件自有窗口 `ui_presentation: "embedded_window"` 与 `ui.embedded`（`ui_window_init`/`ui_window`/`ui_command`/`ui_command_result`/`ui_host_state`/`ui_panel` 等） | 同上；运行时 UI 初始化 10 秒，单次事件响应 5 秒，每请求最多 8 个页面更新；嵌入式窗口初始化 15 秒 |
+| 8 | 串口扩展描述 v4：动态页面 `describe`（离线）与帧预览 `preview`（离线）、执行 `execute`（默认串口事务；`observe:true` 时为离线配置）、串口日志按需解码 v2（`applicable`） | 同上；`describe`/`preview`/`decode` 与 observe 扩展的 `execute` 按离线命令期限，串口 `execute` 按串口命令期限 |
 
-协议版本的协商结果总是 `min(api_max, 7)`。新增字段只在该版本协商后出现，低版本插件不会收到高版本消息。`timeout_secs` 的范围是 `1–900` 秒，确认界面会显示命令期限。
+协议版本的协商结果总是 `min(api_max, 8)`。新增字段只在该版本协商后出现，低版本插件不会收到高版本消息。`timeout_secs` 的范围是 `1–900` 秒，确认界面会显示命令期限。
 
 ## 握手、绑定与调用
 
@@ -138,66 +139,195 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 - **失败恢复**：事务记录起始 DTR/RTS 与波特率，结束或失败时恢复；失败释放后隔离 200 ms 再调度后续工作。恢复失败会清空队列并拒绝后续写入，直到连接恢复可控。
 - **只写语义**：`write` 成功表示宿主驱动接受写入，不代表设备已执行或收到应答；需要应答时使用匹配结束符的 `exchange` 或 `read`。非幂等写入不要在异常后自动重试。
 
-## 串口扩展描述 v1/v2
+## 串口扩展描述 v4
 
-`serial_extensions` 是清单可选对象，仅 API v4–v7 识别；v1 和 v2 不改变 JSON Lines 协议版本。描述版本 v1 只支持面板和工具栏；v2 增加可选的 `detection`、`floating`。未知版本或无效描述会被宿主跳过，插件自有页签和命令仍然可用；有效描述必须包含至少一个面板、工具栏动作、浮动动作或检测规则。RustCOM 只在串口页右侧「扩展」栏呈现这些内容，不在串口日志主体叠加徽标、快捷条或浮动窗口。
+`serial_extensions` 是清单可选对象，仅 API v8 识别；扩展描述本身不改变 JSON Lines 协议版本。v4 不再接受 v1–v3 静态面板/工具栏/浮动描述：扩展区需要展示什么，完全由插件通过离线 `describe` 命令返回的 `SerialPage` 动态描述，宿主用原生 GPUI 统一渲染。清单顶层 `tab` 与 `serial_extensions` 组合定义三种形态：只声明有效 `serial_extensions` 而无 `tab` 是仅扩展页插件，不生成左侧页签和独立页，始终跟随串口页端口；两者同时声明为 Tab + 扩展页插件，可在自有页选择端口；只声明 `tab` 为仅 Tab 插件。API v7 的 `contributes.tabs` 只是自有 Tab 页内部页签。未知版本或无效描述会被宿主跳过，但不影响已声明的插件自有页签和命令；有效描述必须包含完整的页面能力（`describe` + `execute` 成对出现，可带 `preview`）、`detection` 或 `decode` 之一。扩展标签显示名优先使用 `tab`，未声明 `tab` 时在 `describe` 加载后使用页面 `title`，加载前暂用插件 `name`。
 
 ```json
 {
   "serial_extensions": {
-    "version": 2,
-    "panels": [
-      {
-        "id": "device",
-        "title": "设备信息",
-        "view": "key_value",
-        "fields": ["status"],
-        "initial": [["status", "—"]],
-        "actions": ["refresh"]
-      }
-    ],
-    "actions": [
-      { "id": "refresh", "command": "status", "effect": "query", "icon": "refresh" },
-      { "id": "restart", "command": "restart", "effect": "control", "icon": "info" }
-    ],
-    "toolbar": ["restart"],
-    "floating": ["restart"],
+    "version": 4,
+    "describe": "extension_describe",
+    "preview": "extension_preview",
+    "execute": "extension_execute",
     "detection": {
-      "title": "示例设备",
-      "rx_patterns": ["^BOOT:ready$"],
+      "title": "xMbus 设备",
+      "rx_patterns": [],
       "rx_hex_patterns": ["FE A5"],
-      "usb": [{ "vid": "1234", "pid": "5678" }, { "vid": "abcd" }]
-    }
+      "usb": [{ "vid": "1234", "pid": "5678" }]
+    },
+    "decode": { "command": "decode_frame" }
   }
 }
 ```
 
 | 字段 | 约束 |
 |---|---|
-| `version` | `1` 或 `2` |
-| `panels` | 最多 8 个；`id` 唯一且符合标识规则，`title` 非空，`view` 必须为 `key_value`，`fields` 1–16 个唯一字段名，`initial` 的行键必须属于 `fields`，`actions` 只能引用 `effect: "query"` 的动作 |
-| `actions` | 最多 16 个；`id` 和 `command` 合法且各自唯一；每个动作必须被面板、`toolbar` 或 `floating` 引用；可选 `icon` 使用小写 ASCII 内置图标名（字母、数字、`-`、`_`） |
-| `toolbar` | 唯一动作 ID 列表，只能引用 `control` 动作；每个动作对应清单中同 ID 的功能；作为右侧「扩展」工具中的快捷操作显示 |
-| `floating` | v2 可选，最多 16 个唯一动作 ID，只能引用 `control` 动作；兼容字段，与 `toolbar` 一样归并到右侧「扩展」工具的快捷操作区 |
-| `detection` | v2 可选；`title` 非空且最多 64 字符；`rx_patterns` 0–8 条且每条 1–256 字节、不含控制字符、不重复、不区分大小写多行正则；`rx_hex_patterns` 0–8 条十六进制字节串（可含空格），每条 1–64 字节、不重复；`usb` 0–8 项，`vid`/可选 `pid` 为 4 位十六进制字符且去重；三类规则合计至少一条 |
+| `version` | 固定为 `4` |
+| `describe` | 可选；离线零字段命令（`serial: false`、无 `fields`、声明 `command`），返回 `SerialPage` JSON 字符串。声明页面时 `describe` 与 `execute` 必须同时存在 |
+| `preview` | 可选；离线零字段命令，不与 `describe`/`execute` 同 ID，接收 `SerialExtensionInput` 并返回 `SerialPreviewResult` JSON 字符串；绝不访问串口。仅对声明 `preview: true` 且已激活的请求模板生效；快捷指令不调用预览 |
+| `observe` | 可选，默认 `false`。设为 `true` 时必须提供页面并声明 `serial.observe`，激活后订阅当前串口的新事件，`execute` 使用零字段离线命令，无需串口写权限 |
+| `execute` | 声明页面时必需；默认使用串口零字段命令（`serial: true`、无 `fields`，插件声明 `serial.exchange` 与 `serial.control`），接收相同的 `SerialExtensionInput`，通过共享 FIFO 事务执行并返回 `SerialExecuteResult` JSON 字符串 |
+| `detection` | 可选；`title` 非空且最多 64 字符；`rx_patterns` 0–8 条且每条 1–256 字节、不含控制字符、不重复、不区分大小写多行正则；`rx_hex_patterns` 0–8 条十六进制字节串（可含空格），每条 1–64 字节、不重复；`usb` 0–8 项，`vid`/可选 `pid` 为 4 位十六进制字符且去重；三类规则合计至少一条 |
+| `decode` | 可选；`command` 必须是本插件清单中同 ID、零字段、`serial: false` 的离线命令，并且插件声明 `command` 能力；与 describe/preview/execute 命令 ID 互不重复 |
 
-扩展动作的 `command` 必须是插件清单中同 ID、没有输入字段的串口命令，并且插件声明 `serial.exchange` 与 `serial.control`。面板查询调用的 `Invoke.input` 固定为：
+### 页面描述（`SerialPage`）
 
-```json
-{"serial_extensions":1}
-```
-
-成功的查询类命令应返回结构化 JSON 字符串作为 `result.output`：
+`describe` 的 `result.output` 是结构化 JSON 字符串：
 
 ```json
-{"version":1,"fields":[["status","就绪"]]}
+{
+  "version": 1,
+  "title": "xMbus",
+  "description": "xMbus / 标准 Modbus 调试扩展",
+  "quick_actions": [
+    { "id": "device_info", "label": "读取设备信息", "icon": "info", "description": "广播读取 F0 设备信息" }
+  ],
+  "requests": [
+    {
+      "id": "modbus",
+      "label": "Modbus 请求",
+      "description": "选择帧模式与功能码，实时生成完整线路帧",
+      "submit_label": "发送请求",
+      "preview": true,
+      "fields": [
+        { "id": "mode", "label": "帧模式", "kind": "select", "default": "xmbus", "options": [
+          { "value": "xmbus", "label": "xMbus 扩展帧 (FE A5)" },
+          { "value": "std", "label": "标准 Modbus RTU" }
+        ] },
+        { "id": "function", "label": "Function code", "kind": "select", "default": "03", "options": [
+          { "value": "03", "label": "Read Holding Registers (0x03)" },
+          { "value": "06", "label": "Write Single Register (0x06)" }
+        ] },
+        { "id": "start", "label": "起始地址", "kind": "hex", "default": "0000" },
+        { "id": "reg_read_count", "label": "寄存器数量", "kind": "number", "default": "1", "min": 1, "max": 125, "visible_when": [{ "field": "function", "equals": "03" }] },
+        { "id": "reg_value", "label": "写入值", "kind": "hex", "default": "0000", "visible_when": [{ "field": "function", "equals": "06" }] }
+      ]
+    }
+  ]
+}
 ```
 
-字段名必须属于该面板，最多 16 项，值不超过 256 字节且不含控制字符。控制动作输入为空，返回普通文本结果。用户在右侧「扩展」中点击操作后直接发起执行，不叠加额外确认弹窗；宿主仍检查插件状态、连接代次、端口匹配、动作白名单和忙碌状态，并走共享 FIFO 事务队列。断线、禁用、移除或描述变化会清除进行中的结果与授权。
+| 字段 | 约束 |
+|---|---|
+| `version` | 固定为 `1` |
+| `title` | 可选，最多 64 字符，不含控制字符 |
+| `description` | 可选，最多 512 字符 |
+| `quick_actions` | 最多 16 项；`id` 唯一且符合标识规则；`label` 非空且最多 64 字符；可选 `icon` 使用小写 ASCII 内置图标名；`description` 最多 256 字符（描述元数据，当前快捷按钮渲染图标与 `label`）；可选静态 `confirm`（非空且最多 256 字符）；快捷指令无输入字段，不调用 `preview` |
+| `requests` | 最多 12 项；`id` 唯一；`label` 非空且最多 64 字符；`description` 最多 512 字符；`submit_label` 最多 64 字符；可选 `confirm`；`preview`（默认 `false`）表示是否实时请求帧预览，仅当扩展声明 `preview` 命令且扩展已激活时生效；`fields` 最多 16 项 |
+| `requests[].fields[].kind` | `text`、`number`、`hex`、`bytes`、`select`、`checkbox`、`switch` |
+| 字段约束 | `id` 在同一请求内唯一且符合标识规则；`label` 非空且最多 64 字符；`default`/`placeholder` 分别最多 512/256 字符；`select` 需 1–32 个唯一值选项；`number` 可选 `min`/`max`（`min <= max`）与 `step`（>= 1）；`checkbox`/`switch` 默认值只能是 `true`/`false`；`visible_when` 最多 4 条 `{ "field": "...", "equals": "..." }` 条件，引用同一请求中排在更早位置的字段（`equals` 最多 256 字符），只有全部条件相等时该字段才可见并被宿主提交 |
 
-`detection` 仅使用串口页当前连接已经收到的 RX 与端口枚举中的 USB VID/PID。RX 文本用 ANSI/UTF-8 增量解码并在 16 KiB 滚动尾窗中匹配正则，`rx_hex_patterns` 直接对原始 RX 字节的 4 KiB 滚动尾窗做字节串匹配，USB 条件直接匹配枚举结果。命中后当前串口页会自动激活对应扩展并展开右侧「扩展」工具。若没有识别到设备，用户也可以打开右侧「扩展」，从当前串口可用的插件列表中选择要激活的扩展后显示其操作与面板。识别和手动激活都不启动探测进程、不订阅新端口、不发送探测或复位命令。连接代次或端口变化、断开、插件禁用/移除/更新时清除识别状态。插件固定到其他端口时不显示在当前串口页的扩展列表中。串口页扩展区由 RustCOM 核心布局和渲染，插件只能提供受校验的面板与动作声明。
+页面允许 `quick_actions` 与 `requests` 同时为空，但此时 `description` 不能为空。
 
-## 声明式插件 UI（API v7）
+### 参数校验与帧预览（`preview`，离线）
+
+宿主仅在扩展已声明 `preview`、当前请求模板 `preview: true` 且扩展已激活时，在用户修改请求表单、激活扩展或切换模板后以约 180 ms 防抖调用 `preview`；该命令永不访问串口、不占用共享事务队列。快捷指令没有输入字段，不调用预览。`Invoke.input` 为 `SerialExtensionInput` 的紧凑 JSON：
+
+```json
+{"version":1,"kind":"request","id":"modbus","values":{"mode":"xmbus","address":"00000001","function":"03","start":"0000","reg_read_count":"1"}}
+```
+
+- `kind` 为 `quick`（快捷动作）或 `request`（请求模板）；`id` 为对应动作/模板 ID；`values` 是字段 ID 到字符串值的映射（最多 16 项、值最多 512 字符）。宿主只提交当前可见字段的当前值，布尔字段以 `"true"`/`"false"` 字符串表示。当前宿主界面只为请求模板调用 `preview`；`kind: "quick"` 保留在输入与执行契约中，供协议测试或自定义客户端使用。
+- 成功结果 `result.output` 为 `SerialPreviewResult` JSON 字符串：
+
+```json
+{
+  "version": 1,
+  "valid": true,
+  "title": "Modbus Read Holding Registers",
+  "summary": "标准 Modbus · 从站 0x01 · 起始 0x0000 · 1 个寄存器",
+  "hex": "01 03 00 00 00 01 84 0A",
+  "confirm": "将写入单个保持寄存器。确认目标地址、寄存器地址与写入值无误？"
+}
+```
+
+| 字段 | 约束 |
+|---|---|
+| `version` | 固定为 `1` |
+| `valid` | `false` 时必须在 `error` 给出原因（最多 512 字符），且 `title`/`summary`/`hex` 为空、无 `confirm`，用于表示参数校验失败（不是调用失败） |
+| `valid: true` 时 | `error` 为空；`title` 可选且最多 128 字符；`summary` 最多 512 字符；`hex` 为 1–2048 字节完整线路帧的十六进制（可含空格，插件应包含 CRC/校验）；可选 `confirm` 为按当前参数计算的动态确认文案（最多 256 字符） |
+
+### 执行（`execute`，共享串口事务）
+
+`observe: true` 时，配置操作可在激活后离线执行，表单提交成功后重新调用 `describe`。其余扩展的 `execute` 复用共享 FIFO 串口事务队列，输入与 `preview` 相同。宿主检查插件已启用、扩展已由用户激活、当前端口已连接、调用代次匹配、队列空闲且输入有效。成功时 `result.output` 为 `SerialExecuteResult` JSON 字符串；业务失败使用普通 `error`，显示在扩展结果区且不影响其他插件：
+
+```json
+{
+  "version": 1,
+  "title": "读取保持寄存器",
+  "summary": "从站 0x01 · 2 个寄存器",
+  "fields": [{ "name": "寄存器 0x0000", "value": "0x1234" }],
+  "logs": ["TX 01 03 00 00 00 02 C4 0B", "RX 01 03 04 12 34 56 78 ..."]
+}
+```
+
+| 字段 | 约束 |
+|---|---|
+| `version` | 固定为 `1` |
+| `title` / `summary` | 可选，分别最多 128 / 512 字符，不含控制字符 |
+| `fields` | 最多 32 项，`name` 非空且最多 64 字符，`value` 最多 512 字符 |
+| `logs` | 最多 32 行，每行最多 512 字符 |
+
+上述字段可全为空。执行期间宿主占用共享串口事务队列；断线、取消、取消激活或插件退出都会终止并释放队列。结果解析或校验失败作为扩展执行错误显示。
+
+### 扩展栏交互与授权
+
+- 串口页右侧「扩展」栏以浏览器式横向标签页列出当前端口可见的已启用插件扩展，可同时存在多个插件；每个标签较高以容纳更大的扩展图标，图标本身即激活开关（灰为未激活、绿为已激活），激活后整个标签切换为绿色背景；点击名称切换当前查看的页面，激活标签右侧独立颜色的 `×` 用于取消激活（未激活时为灰色且不可点击）——激活与关闭只由标签控制。收起/展开整个扩展栏直接点击右侧「扩展」图标，不再显示顶部「扩展 / 收起」标题行，也不显示额外插件标题栏或激活卡片。无论是否激活，宿主都会调用离线 `describe` 并完整渲染扩展页面；未激活时页面照常展示，但所有输入控件、快捷指令、预览生成与提交执行均禁用，并在页面顶部提示点击标签上的扩展图标激活。激活状态下切换标签或收起扩展栏会保留各标签的输入草稿、预览与结果；取消激活会立即撤销授权、取消进行中的任务，并清除该插件的交互状态（页面随后以未激活禁用态重新展示）与解码结果。识别（`detection`）只会展开扩展栏并提示命中的标签，不会自动激活。
+- 快捷动作：无输入字段，不调用 `preview`。页面声明静态 `confirm` 时点击先确认，否则直接执行。请求模板：当扩展声明 `preview` 且模板 `preview: true` 时，字段变化触发防抖预览；仅当扩展已激活、预览 `valid: true` 且没有进行中预览/待处理修改时才能提交；动态 `preview.confirm` 优先于模板静态 `confirm`。未启用预览的模板使用静态确认或直接执行。等待执行时可取消；失败或超时显示错误并保留草稿与已有预览供重试；修改参数会清除旧预览并重新生成。
+- 扩展区由 RustCOM 核心布局和渲染，插件不注入任意 GPUI 控件或窗口，也不改动串口日志主体或添加浮动覆盖层。
+- `detection` 仅使用串口页当前连接已经收到的 RX 与端口枚举中的 USB VID/PID。RX 文本用 ANSI/UTF-8 增量解码并在 16 KiB 滚动尾窗中匹配正则，`rx_hex_patterns` 直接对原始 RX 字节的 4 KiB 滚动尾窗做字节串匹配，USB 条件直接匹配枚举结果。连接代次或端口变化、断开、插件禁用/移除/更新时清除识别状态。插件固定到其他端口时不显示在当前串口页的扩展列表中。
+
+### 串口日志按需解析（`decode` v2）
+
+`decode` 声明使插件可以解析用户在串口日志中点击展开的单条记录：
+
+- 宿主仅对**当前串口可见、已启用且已被用户激活**并声明了 `decode` 的扩展插件发起异步调用；未激活的插件不参与解析。多个已激活且声明解码的插件会各自得到一份输入并分别显示结果，互不覆盖；插件对不属于自己的记录返回 `applicable: false`，宿主隐藏该结果。
+- 用户展开一条日志记录的详情区（已有 HEX、加书签、复制 HEX、收起、来源）时，宿主按该行在显示块中的原始字节范围构造 `Invoke.input`，通过离线命令（无 `Bind`、不占用、不清空也不改变串口事务）发给 `decode.command`。文本模式下字节范围为该显示行的原始切片；HEX 模式下为整块字节。
+- `Invoke.input` 为紧凑 JSON：
+
+```json
+{"version":2,"seq":123,"rx":true,"offset":0,"line":0,"hex":"FEA5F65A"}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `version` | 固定为 `2` |
+| `seq` | 日志显示块起始事件序号 |
+| `rx` | `true` 为 RX，`false` 为 TX |
+| `offset` | 该行在原始块字节中的起始偏移（0–4096） |
+| `line` | 文本模式下的显示行号；HEX 模式固定为 `0`（0–4096） |
+| `hex` | 原始字节的十六进制字符串（无空格或允许空白，最多 2048 字节） |
+
+- 命令成功时 `result.output` 必须是如下结构的 JSON 字符串：
+
+```json
+{
+  "version": 2,
+  "applicable": true,
+  "title": "xMbus · F6 广播发现查询",
+  "summary": "TX · 18 B · 地址 0xFFFFFFFF · 功能码 0xF6",
+  "fields": [
+    { "name": "发现命令", "value": "0x00 查询区间（广播发现）", "raw": "00", "offset": 7, "length": 1 }
+  ]
+}
+```
+
+| 字段 | 约束 |
+|---|---|
+| `version` | 固定为 `2` |
+| `applicable` | 可选，默认 `true`；为 `false` 时 `title`、`summary` 必须为空且 `fields` 必须为空，宿主隐藏该插件结果 |
+| `title` | 可选，最多 128 字符，不含控制字符 |
+| `summary` | 可选，最多 512 字符，不含控制字符 |
+| `fields` | 最多 64 项；`applicable: true` 时 `title`、`summary` 与 `fields` 不能同时为空 |
+| `fields[].name` / `value` | `name` 非空且最多 64 字符；`value` 最多 512 字符；均不含控制字符 |
+| `fields[].raw` | 可选，十六进制字节串（可含空白），最多 2048 字节 |
+| `fields[].offset` / `length` | 可选，均 0–4096，且 `offset + length <= 4096` |
+
+- 展开记录详情后显示「解析」区，每个有结果且 `applicable` 的解码插件占一个独立分段：等待时为「解析中…」，失败显示错误，成功显示插件名、`title`、`summary` 和字段表（名称、原始字节/偏移、值）。悬停带 `offset` 与 `length` 的字段时，在详情区原始 HEX 中高亮对应字节范围。「重新解析」按钮可强制重新请求。结果按插件 ID、日志块序号、行号与字节内容校验；取消激活、插件禁用/移除、断线、清屏或重建显示块时清除，过期或未知请求的结果被忽略。超出 2048 字节的记录在本地直接标记失败，不发送给插件。
+- 激活解码插件时，当前已展开的日志行会补发解析请求；点击新行展开时才触发解析，不会随串口持续收发自动解析全部日志。
+
+## 声明式插件 UI 与 API v7
 
 API v7 允许插件通过 `ui`（单页）或 `contributes`（多页贡献点）声明自有页面的 UI Schema。Schema 由宿主校验并渲染，`contributes.tabs`、`sidebar_panels`、`toolbar`、`floating_actions` 取代按插件 ID 的宿主硬编码。
 

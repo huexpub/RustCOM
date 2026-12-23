@@ -5,6 +5,7 @@ use rustcom_plugin_host::{
 use std::collections::BTreeMap;
 
 mod extensions;
+mod decode;
 mod embedded;
 mod live;
 mod ports;
@@ -331,7 +332,8 @@ pub(super) struct PluginPage {
     pub(crate) tools: rustcom_plugin_ui::Tools,
     ports: BTreeMap<String, ports::PluginPortState>,
     extensions: extensions::Extensions,
-    discard_extension_result: Option<String>,
+    decodes: decode::Decodes,
+    pending_extension_outcomes: Vec<rustcom_plugin_host::ExtensionOutcome>,
     pub(crate) busy: bool,
     pub(crate) load_epoch: u64,
     pub(crate) entries: Vec<Plugin>,
@@ -355,13 +357,18 @@ pub(super) struct PluginPage {
 }
 
 impl PluginPage {
+    pub(crate) fn decode_highlight_span(&self, key: (u64, usize)) -> Option<(usize, usize)> {
+        self.decodes.highlight_span(key)
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         Self {
             host: None,
             tools: Default::default(),
             ports: BTreeMap::new(),
             extensions: Default::default(),
-            discard_extension_result: None,
+            decodes: Default::default(),
+            pending_extension_outcomes: Vec::new(),
             busy: false,
             load_epoch: 0,
             entries: vec![],
@@ -386,7 +393,12 @@ impl PluginPage {
 
     #[cfg(test)]
     pub(crate) fn active_extension(&self) -> Option<&str> {
-        self.extensions.active.as_deref()
+        self.extensions.active.iter().next().map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detected_extensions(&self) -> Vec<&str> {
+        self.extensions.detected.iter().map(String::as_str).collect()
     }
 
     pub(crate) fn ui_tab_index(
@@ -429,14 +441,29 @@ impl PluginPage {
         let mut changed = false;
         while let Some(result) = self.host.as_mut().and_then(Host::poll) {
             changed = true;
-            if self.finish_extension(&result) {
-                continue;
-            }
             if self.entries.iter().any(|p| p.enabled && p.id == result.0) {
                 let id = result.0.clone();
                 self.outputs.insert(id.clone(), result.1.clone());
                 self.output = Some(result);
             }
+        }
+        if let Some(host) = self.host.as_mut() {
+            self.pending_extension_outcomes
+                .extend(host.drain_extensions());
+        }
+        let Self {
+            host,
+            entries,
+            decodes,
+            extensions,
+            ..
+        } = self;
+        if let Some(host) = host.as_mut() {
+            for outcome in host.drain_decodes() {
+                changed = true;
+                decodes.finish(outcome, &extensions.active, entries);
+            }
+            decodes.dispatch(host, entries);
         }
         changed
     }
@@ -509,13 +536,9 @@ impl Desktop {
         self.plugins
             .entries
             .iter()
-            .filter(|plugin| plugin.enabled)
+            .filter(|plugin| plugin.enabled && plugin.tab.is_some())
             .map(|plugin| {
-                let label = if plugin.tab.trim().is_empty() {
-                    plugin.name.clone()
-                } else {
-                    plugin.tab.clone()
-                };
+                let label = plugin.tab.clone().unwrap_or_else(|| plugin.name.clone());
                 (plugin.id.clone(), label)
             })
             .collect()
@@ -530,7 +553,7 @@ impl Desktop {
             .plugins
             .entries
             .iter()
-            .any(|plugin| plugin.enabled && plugin.id == id)
+            .any(|plugin| plugin.enabled && plugin.id == id && plugin.tab.is_some())
         {
             return false;
         }
@@ -1371,6 +1394,14 @@ impl Desktop {
         let id = plugin.id.clone();
         let remove_id = id.clone();
         let open_id = id.clone();
+        let open_extension_id = id.clone();
+        let open_extension = enabled
+            && plugin.tab.is_none()
+            && plugin
+                .serial_extensions
+                .as_ref()
+                .is_some_and(|ext| ext.valid())
+            && self.extension_visible(plugin);
         let rollback_id_base = id.clone();
         let rollback_target = page
             .host
@@ -1392,7 +1423,7 @@ impl Desktop {
                     .child(if enabled { "已启用" } else { "已禁用" }),
             )
             .child(div().flex_1());
-        if enabled {
+        if enabled && plugin.tab.is_some() {
             header = header.child(Self::segment(
                 cx,
                 ("open-tool", i),
@@ -1400,6 +1431,22 @@ impl Desktop {
                 false,
                 !page.busy,
                 move |s, _, cx| s.navigate(Page::Plugin(open_id.clone()), cx),
+            ));
+        } else if open_extension {
+            header = header.child(Self::segment(
+                cx,
+                ("open-extension", i),
+                "打开扩展页",
+                false,
+                !page.busy,
+                move |s, _, cx| {
+                    s.select_extension_tab(&open_extension_id);
+                    if s.page != Page::Terminal {
+                        s.navigate(Page::Terminal, cx);
+                    }
+                    s.auto_open_extensions();
+                    cx.notify();
+                },
             ));
         }
         let blocked = page

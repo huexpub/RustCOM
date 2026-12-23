@@ -277,8 +277,13 @@ impl Desktop {
             );
         }
     }
-    pub(super) fn marked_hex(&self, block: &uart::Block, encoded: String) -> StyledText {
-        let mut ranges = Vec::<std::ops::Range<usize>>::new();
+    pub(super) fn marked_hex(
+        &self,
+        block: &uart::Block,
+        encoded: String,
+        decode_span: Option<(usize, usize)>,
+    ) -> StyledText {
+        let mut bookmark_ranges = Vec::<std::ops::Range<usize>>::new();
         if self.binary {
             let block_start = (block.seq, 0usize);
             let block_len = block.bytes.len();
@@ -334,13 +339,13 @@ impl Desktop {
                 let start_char = start * 3;
                 let end_char = (end * 3 - 1).min(encoded.len());
                 if start_char < end_char && end_char <= encoded.len() {
-                    ranges.push(start_char..end_char);
+                    bookmark_ranges.push(start_char..end_char);
                 }
             }
         }
-        ranges.sort_unstable_by_key(|r| r.start);
+        bookmark_ranges.sort_unstable_by_key(|range| range.start);
         let mut merged = Vec::<std::ops::Range<usize>>::new();
-        for range in ranges {
+        for range in bookmark_ranges {
             if let Some(last) = merged.last_mut()
                 && range.start <= last.end
             {
@@ -349,16 +354,60 @@ impl Desktop {
                 merged.push(range);
             }
         }
-        StyledText::new(encoded).with_highlights(merged.into_iter().map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    color: Some(rgb(0xffdb92).into()),
-                    background_color: Some(rgb(0x493b22).into()),
-                    ..Default::default()
-                },
-            )
-        }))
+        let decode_range = decode_span.and_then(|(offset, length)| {
+            if length == 0 {
+                return None;
+            }
+            let start_char = offset.saturating_mul(3).min(encoded.len());
+            let end_char = offset
+                .saturating_add(length)
+                .saturating_mul(3)
+                .saturating_sub(1)
+                .min(encoded.len());
+            (start_char < end_char).then_some(start_char..end_char)
+        });
+        let mut highlights: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+        for range in merged {
+            if let Some(overlay) = &decode_range
+                && range.start < overlay.end
+                && overlay.start < range.end
+            {
+                if range.start < overlay.start {
+                    highlights.push((range.start..overlay.start, false));
+                }
+                if overlay.end < range.end {
+                    highlights.push((overlay.end..range.end, false));
+                }
+            } else {
+                highlights.push((range, false));
+            }
+        }
+        if let Some(range) = decode_range {
+            highlights.push((range, true));
+        }
+        highlights.sort_unstable_by_key(|(range, _)| range.start);
+        let styles: Vec<_> = highlights
+            .into_iter()
+            .map(|(range, decode)| {
+                (
+                    range,
+                    if decode {
+                        HighlightStyle {
+                            color: Some(rgb(0x76bdff).into()),
+                            background_color: Some(rgb(0x1b3044).into()),
+                            ..Default::default()
+                        }
+                    } else {
+                        HighlightStyle {
+                            color: Some(rgb(0xffdb92).into()),
+                            background_color: Some(rgb(0x493b22).into()),
+                            ..Default::default()
+                        }
+                    },
+                )
+            })
+            .collect();
+        StyledText::new(encoded).with_highlights(styles)
     }
     pub(super) fn add_mark(&mut self, seq: u64, offset: usize, len: usize) {
         let i = &mut self.inspector;
@@ -661,8 +710,12 @@ impl Desktop {
                         .entries
                         .iter()
                         .find(|plugin| plugin.id == *id)
-                        .map(|plugin| plugin.tab.clone())
-                        .filter(|tab| !tab.trim().is_empty())
+                        .map(|plugin| {
+                            plugin
+                                .tab
+                                .clone()
+                                .unwrap_or_else(|| plugin.name.clone())
+                        })
                         .unwrap_or_else(|| id.clone());
                     users.push(name);
                 }
@@ -747,16 +800,31 @@ impl Desktop {
         self.inspector.width.min(limit).max(px(0.))
     }
 
-    pub(super) fn with_inspector(&self, middle: Div, window: &Window, cx: &Context<Self>) -> Div {
-        let i = &self.inspector;
+    pub(super) fn with_inspector(
+        &mut self,
+        middle: Div,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let has_ext =
             self.page == Page::Terminal && !self.archive.replaying() && self.has_extensions();
-        let open = i
+        let hidden = self.inspector.hidden;
+        let pane_width = self.inspector.width;
+        let open = self
+            .inspector
             .open
             .get(&self.page)
             .copied()
-            .filter(|t| !i.hidden && (*t != Tool::Extensions || has_ext));
-        let unread = i.unread_count();
+            .filter(|t| !hidden && (*t != Tool::Extensions || has_ext));
+        let unread = self.inspector.unread_count();
+        let marks_count = self.inspector.marks.iter().count();
+        let bubble_present = self.inspector.notices.bubble.is_some();
+        let bubble = self
+            .inspector
+            .notices
+            .bubble
+            .as_ref()
+            .map(|bubble| (bubble.id, bubble.text.clone()));
         let mut rail = col()
             .id("inspector-rail")
             .overflow_y_scroll()
@@ -774,7 +842,7 @@ impl Desktop {
             (Tool::Extensions, "plug-zap", 0),
             (Tool::Runtime, "activity", 0),
             (Tool::Highlight, "highlighter", 0),
-            (Tool::Marks, "bookmark", i.marks.iter().count()),
+            (Tool::Marks, "bookmark", marks_count),
         ] {
             if tool == Tool::Extensions && !has_ext {
                 continue;
@@ -794,7 +862,7 @@ impl Desktop {
                     .cursor_pointer()
                     .when(active, |d| d.bg(rgb(0x2b4028)))
                     .when(
-                        tool == Tool::Notices && !active && i.notices.bubble.is_some(),
+                        tool == Tool::Notices && !active && bubble_present,
                         |d| d.bg(rgb(0x25313a)),
                     )
                     .hover(|d| d.bg(rgb(LINE)))
@@ -856,13 +924,13 @@ impl Desktop {
                 Tool::Marks => self.mark_list(cx),
                 Tool::Highlight => self.rule_panel(cx),
                 Tool::Find => self.find_panel(cx),
-                Tool::Extensions => self.extension_panel(cx),
+                Tool::Extensions => self.extension_panel(window, cx),
                 Tool::Runtime => self.runtime_panel(),
             };
             let pane = div()
                 .flex()
                 .h_full()
-                .w(i.width.min(limit))
+                .w(pane_width.min(limit))
                 .flex_shrink_0()
                 .bg(rgb(PANEL))
                 .occlude()
@@ -883,38 +951,52 @@ impl Desktop {
                             cx.notify();
                         })),
                 )
-                .child(
-                    col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(row().p_3().child(tool.title()).child(div().flex_1()).child(
-                            Self::segment(
-                                cx,
-                                "hide-tool",
-                                "收起",
-                                false,
-                                true,
-                                move |s, _, _| s.show_tool(tool),
-                            ),
-                        ))
-                        .child(
-                            div()
-                                .id(("tool-scroll", tool as usize))
-                                .flex_1()
-                                .min_h_0()
-                                .px_2()
-                                .pb_2()
-                                .overflow_y_scroll()
-                                .child(list),
-                        ),
-                );
+                .child({
+                    let extension_tool = tool == Tool::Extensions;
+                    let mut pane = col().flex_1().min_w_0();
+                    if !extension_tool {
+                        pane = pane.child(
+                            row()
+                                .p_3()
+                                .child(tool.title())
+                                .child(div().flex_1())
+                                .child(Self::segment(
+                                    cx,
+                                    "hide-tool",
+                                    "收起",
+                                    false,
+                                    true,
+                                    move |s, _, _| s.show_tool(tool),
+                                )),
+                        );
+                    }
+                    pane.child(if extension_tool {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(list)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(("tool-scroll", tool as usize))
+                            .flex_1()
+                            .min_h_0()
+                            .px_2()
+                            .pb_2()
+                            .overflow_y_scroll()
+                            .child(list)
+                            .into_any_element()
+                    })
+                });
             content = content.child(pane);
         }
-        if let Some(bubble) = &i.notices.bubble {
-            let id = bubble.id;
+        let native_plugin = matches!(&self.page, Page::Plugin(id) if self.plugins.embedded_windows.contains_key(id));
+        if let Some((id, text)) = bubble {
             // Native plugin child windows cover the host's GPUI content. Keep the
             // badge visible there and draw the bubble whenever host space is available.
-            let native_plugin = matches!(&self.page, Page::Plugin(id) if self.plugins.embedded_windows.contains_key(id));
             if !native_plugin || open.is_some() {
                 content = content.child(
                     row()
@@ -929,7 +1011,7 @@ impl Desktop {
                         .border_color(rgb(LINE))
                         .bg(rgb(0x25313a))
                         .max_w(if native_plugin {
-                            i.width.min(limit) - px(16.)
+                            pane_width.min(limit) - px(16.)
                         } else {
                             px(320.)
                         })
@@ -941,7 +1023,7 @@ impl Desktop {
                                 .id("view-notice-bubble")
                                 .min_w_0()
                                 .cursor_pointer()
-                                .child(bubble.text.clone())
+                                .child(text)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.inspector.mark_notice_read(id);
                                     s.inspector.open.insert(s.page.clone(), Tool::Notices);
@@ -964,7 +1046,7 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .child(content)
-            .when(!i.hidden, |d| d.child(rail))
+            .when(!hidden, |d| d.child(rail))
     }
 }
 

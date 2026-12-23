@@ -257,9 +257,7 @@ impl DeviceTracker {
 #[cfg(test)]
 mod tests {
     use super::DeviceTracker;
-    use rustcom_plugin_host::{
-        Plugin, SerialDetection, SerialEffect, SerialExtensions, SerialUsbMatch,
-    };
+    use rustcom_plugin_host::{Plugin, SerialDetection, SerialExtensions, SerialUsbMatch};
 
     fn plugin(id: &str, enabled: bool, detection: SerialDetection) -> Plugin {
         Plugin {
@@ -270,21 +268,17 @@ mod tests {
             enabled,
             commands: vec![],
             capabilities: vec![],
-            tab: id.into(),
+            tab: Some(id.into()),
             groups: vec![],
             ui_presentation: rustcom_plugin_host::UiPresentation::Schema,
             serial_extensions: Some(SerialExtensions {
-                version: 2,
-                panels: vec![],
-                actions: vec![rustcom_plugin_host::SerialAction {
-                    id: "status".into(),
-                    command: "status".into(),
-                    effect: SerialEffect::Control,
-                    icon: None,
-                }],
-                toolbar: vec![],
-                floating: vec!["status".into()],
+                version: 4,
+                observe: false,
                 detection: Some(detection),
+                describe: Some("describe".into()),
+                preview: None,
+                execute: Some("execute".into()),
+                decode: None,
             }),
             contributes: None,
             ui: None,

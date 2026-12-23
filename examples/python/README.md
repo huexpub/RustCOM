@@ -4,7 +4,7 @@
 
 | 文件 | 说明 |
 |---|---|
-| [`rustcom_plugin.py`](rustcom_plugin.py) | 标准库 JSON Lines 客户端，支持 API v2–v6 握手、可选绑定、调用、交换、只写、流式读取、控制线、面板和错误 |
+| [`rustcom_plugin.py`](rustcom_plugin.py) | 标准库 JSON Lines 客户端，提供 API v2–v6 串口/观察/面板辅助；通用 `invoke` / `result` 也可处理 API v8 扩展命令 JSON |
 | [`rustcom_serial.py`](rustcom_serial.py) | 基于 `PluginClient` 的通用 pySerial 兼容子集，供已有串口工具复用 |
 | [`transport.py`](transport.py) | API v2 示例插件 `rustcom.python-echo`，在模拟回环上回显两行数据 |
 | [`plugin.json`](plugin.json) | 示例插件清单：`id = rustcom.python-echo`，`api_min = api_max = 2`，命令 `echo`，`demo_only: true` |
@@ -90,4 +90,4 @@ else:
 python -B -m unittest discover -s examples/python -p "test_*.py"
 ```
 
-示例 `transport.py` 声明 `demo_only: true`，只在 RustCOM 的模拟回环上执行。使用根目录签名打包流程生成 `target/release/packages/python-echo.rcom-plugin` 后，在应用「插件 → 安装签名包」中安装并启用，左侧会出现 **Python** 页签。打包需要与宿主内嵌发布者公钥匹配的签名私钥，具体步骤见[编写插件](../../docs/plugin-guide.md#7-打包签名与安装)。
+示例 `transport.py` 声明 `demo_only: true`，只在 RustCOM 的模拟回环上执行。使用根目录签名打包流程生成 `target/release/packages/python-echo.rcom-plugin` 后，在应用「插件 → 安装签名包」中安装并启用，左侧会出现 **Python** 页签。打包需要与宿主内嵌发布者公钥匹配的签名私钥，具体步骤见[编写插件](../../docs/plugin-guide.md#9-打包签名与安装)。

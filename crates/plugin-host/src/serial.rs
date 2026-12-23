@@ -1,25 +1,42 @@
-use crate::{Access, Host, SerialEffect, SerialExtensions, SerialSurface, registry::Entry};
+use crate::{ExtensionOutcome, Host, registry::Entry};
 use rustcom_plugin_api::{
-    SERIAL_EXTENSION_VERSION, SERIAL_QUERY_INPUT, SerialResult, valid_fields,
+    SerialExecuteResult, SerialExtensionInput, SerialPage, SerialPreviewResult,
 };
 use std::collections::HashSet;
 
 impl Entry {
-    /// Validate the entire publication, both when listing and at dispatch.
-    pub(super) fn extensions(&self) -> Option<&SerialExtensions> {
-        let m = &self.manifest;
-        let ext = m.serial_extensions.as_ref()?;
-        if !self.enabled || m.protocol() < 4 || !ext.valid() {
+    /// Validate the entire extension publication, both when listing and at dispatch.
+    pub(super) fn extensions(&self) -> Option<&rustcom_plugin_api::SerialExtensions> {
+        let manifest = &self.manifest;
+        let ext = manifest.serial_extensions.as_ref()?;
+        if !self.enabled || manifest.protocol() < 8 || !ext.valid() {
             return None;
         }
-        for a in &ext.actions {
-            // The command's declared effect is authoritative; no plugin IDs are special-cased.
-            let cmd = m.commands.iter().find(|c| c.id == a.command)?;
-            if !m.allows("serial.exchange")
-                || !m.allows("serial.control")
-                || !cmd.serial
-                || !cmd.fields.is_empty()
-            {
+        if ext.observe && !manifest.allows("serial.observe") {
+            return None;
+        }
+        for command_id in ext.describe.iter().chain(&ext.preview) {
+            let command = manifest.commands.iter().find(|c| &c.id == command_id)?;
+            if !manifest.allows("command") || command.serial || !command.fields.is_empty() {
+                return None;
+            }
+        }
+        if let Some(command_id) = &ext.execute {
+            let command = manifest.commands.iter().find(|c| &c.id == command_id)?;
+            let allowed = if ext.observe {
+                manifest.allows("command") && !command.serial
+            } else {
+                manifest.allows("serial.exchange") && manifest.allows("serial.control") && command.serial
+            };
+            if !allowed || !command.fields.is_empty() {
+                return None;
+            }
+        }
+        if let Some(decode) = &ext.decode {
+            // Decoding a clicked log record is an offline, zero-field command so it
+            // works without owning or disturbing the active serial transaction.
+            let command = manifest.commands.iter().find(|c| c.id == decode.command)?;
+            if !manifest.allows("command") || command.serial || !command.fields.is_empty() {
                 return None;
             }
         }
@@ -27,40 +44,27 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SerialUpdate {
-    pub plugin: String,
-    pub generation: u64,
-    pub call_id: u64,
-    pub panel: String,
-    pub fields: Vec<[String; 2]>,
-}
-
 pub(super) struct Call {
-    plugin: String,
-    generation: u64,
-    call_id: u64,
-    panel: Option<String>,
-    effect: SerialEffect,
+    pub(super) plugin: String,
+    pub(super) token: u64,
+    pub(super) generation: u64,
 }
 
 #[derive(Default)]
 pub(super) struct State {
-    grants: HashSet<(String, SerialEffect)>,
+    grants: HashSet<String>,
     pub(super) pending: Option<Call>,
-    // Only one command can run at once. Keep at most its latest result.
-    ready: Option<SerialUpdate>,
 }
+
 impl State {
-    pub(super) fn pending_matches(&self, id: &str) -> bool {
-        self.pending.as_ref().is_some_and(|call| call.plugin == id)
+    pub(super) fn pending_matches(&self, id: &str, token: u64, generation: u64) -> bool {
+        self.pending.as_ref().is_some_and(|call| {
+            call.plugin == id && call.token == token && call.generation == generation
+        })
     }
 
     pub(super) fn forget(&mut self, id: &str) {
-        self.grants.retain(|(plugin, _)| plugin != id);
-        if self.ready.as_ref().is_some_and(|u| u.plugin == id) {
-            self.ready = None;
-        }
+        self.grants.remove(id);
         if self.pending.as_ref().is_some_and(|call| call.plugin == id) {
             self.pending = None;
         }
@@ -68,147 +72,225 @@ impl State {
 }
 
 impl Host {
-    pub fn serial_granted(&self, id: &str, effect: SerialEffect) -> bool {
-        self.access_for(id).is_some_and(Access::connected)
-            && self.serial.grants.contains(&(id.to_owned(), effect))
+    /// Whether the user has explicitly activated this plugin's serial extension.
+    /// Activation is independent from the serial connection; serial execution still
+    /// requires a connected session and matching generation.
+    pub fn serial_granted(&self, id: &str) -> bool {
+        self.serial.grants.contains(id)
     }
 
-    pub fn set_serial_grant(
-        &mut self,
-        id: &str,
-        effect: SerialEffect,
-        granted: bool,
-    ) -> Result<(), String> {
-        let key = (id.to_owned(), effect);
+    pub fn set_serial_grant(&mut self, id: &str, granted: bool) -> Result<(), String> {
         if granted {
-            self.connected_for(id)?;
-            if !self.entries[self.index(id)?]
-                .extensions()
-                .is_some_and(|e| e.actions.iter().any(|a| a.effect == effect))
-            {
-                return Err("插件未启用或未声明允许的串口扩展".into());
+            let entry = &self.entries[self.index(id)?];
+            if !entry.enabled || entry.extensions().is_none() {
+                return Err("插件未声明有效的串口扩展".into());
             }
-            self.serial.grants.insert(key);
+            self.serial.grants.insert(id.to_owned());
         } else {
-            self.serial.grants.remove(&key);
+            self.serial.grants.remove(id);
+            if self.observer_extension(id) {
+                self.unobserve(id);
+                for job in &mut self.jobs {
+                    if job.id == id && matches!(job.extension(), Some(crate::ExtensionJob::Execute { .. })) {
+                        job.cancel();
+                    }
+                }
+            }
             if self
                 .serial
                 .pending
                 .as_ref()
-                .is_some_and(|c| c.plugin == id && c.effect == effect)
+                .is_some_and(|call| call.plugin == id)
             {
+                self.serial.pending = None;
                 self.cancel_plugin(id);
-            }
-            if effect == SerialEffect::Query
-                && self.serial.ready.as_ref().is_some_and(|u| u.plugin == id)
-            {
-                self.serial.ready = None;
             }
         }
         Ok(())
     }
 
-    pub fn invoke_serial(
-        &mut self,
-        id: &str,
-        panel: Option<&str>,
-        action: &str,
-        generation: u64,
-    ) -> Result<u64, String> {
-        let surface = panel.map_or(SerialSurface::Toolbar, SerialSurface::Panel);
-        self.invoke_serial_at(id, surface, action, generation)
+    /// Start a server-described extension page query (offline, no serial binding).
+    pub fn invoke_extension_describe(&mut self, id: &str, token: u64) -> Result<(), String> {
+        let entry = self.entries[self.index(id)?].clone();
+        if !entry.enabled {
+            return Err("插件未启用".into());
+        }
+        let command = entry
+            .extensions()
+            .and_then(|ext| ext.describe.clone())
+            .ok_or_else(|| "插件未声明串口扩展页面".to_string())?;
+        self.invoke_internal(id, &command, "", None, Some(crate::ExtensionJob::Describe(token)))
     }
 
-    pub fn invoke_serial_at(
+    /// Start an offline frame-preview invocation. Preview never touches serial.
+    pub fn invoke_extension_preview(
         &mut self,
         id: &str,
-        surface: SerialSurface<'_>,
-        action: &str,
-        generation: u64,
-    ) -> Result<u64, String> {
-        if self.connected_for(id)?.generation() != generation {
-            return Err("串口会话已变更".into());
+        token: u64,
+        input: &str,
+    ) -> Result<(), String> {
+        let entry = self.entries[self.index(id)?].clone();
+        if !entry.enabled {
+            return Err("插件未启用".into());
         }
-        if self.serial.pending.is_some() {
+        let command = entry
+            .extensions()
+            .and_then(|ext| ext.preview.clone())
+            .ok_or_else(|| "插件未声明帧预览能力".to_string())?;
+        if !self.serial_granted(id) {
+            return Err("当前扩展未激活".into());
+        }
+        let parsed: SerialExtensionInput = serde_json::from_str(input)
+            .map_err(|_| "无效的串口扩展预览输入".to_string())?;
+        if !parsed.valid() {
+            return Err("串口扩展预览输入字段无效".into());
+        }
+        let canonical = serde_json::to_string(&parsed).map_err(|error| error.to_string())?;
+        self.invoke_internal(
+            id,
+            &command,
+            &canonical,
+            None,
+            Some(crate::ExtensionJob::Preview(token)),
+        )
+    }
+
+    pub(super) fn observer_extension(&self, id: &str) -> bool {
+        self.index(id).ok().and_then(|i| self.entries[i].extensions()).is_some_and(|ext| ext.observe)
+    }
+
+    /// Only attach to the exact session shown on the terminal. A plugin tab
+    /// may have selected a different port or already started its own observer.
+    pub fn observe_extension(&mut self, id: &str, terminal: u64) -> Result<(), String> {
+        if !self.serial_granted(id) || !self.observer_extension(id) {
+            return Err("观察扩展未激活".into());
+        }
+        if self.connected_for(id)?.generation() != terminal {
+            return Err("插件端口与串口页不同，请选择跟随串口页".into());
+        }
+        if !self.observing(id) {
+            self.observe(id)?;
+        }
+        Ok(())
+    }
+
+    /// Execute observer rules offline. Only serial executions enter the shared FIFO.
+    pub fn invoke_extension_execute(
+        &mut self,
+        id: &str,
+        token: u64,
+        generation: u64,
+        input: &str,
+    ) -> Result<(), String> {
+        let offline = self.observer_extension(id);
+        if !offline && self.serial.pending.is_some() {
             return Err("请等待当前串口扩展操作结束".into());
         }
-        let ext = self.entries[self.index(id)?]
-            .extensions()
-            .ok_or("串口扩展不可用")?;
-        let allowed = match surface {
-            SerialSurface::Panel(key) => {
-                &ext.panels
-                    .iter()
-                    .find(|p| p.id == key)
-                    .ok_or("未知面板")?
-                    .actions
-            }
-            SerialSurface::Toolbar => &ext.toolbar,
-            SerialSurface::Floating => &ext.floating,
-        };
-        let a = ext
-            .actions
-            .iter()
-            .find(|a| a.id == action && allowed.contains(&a.id))
-            .ok_or("此位置未开放该操作")?;
-        let effect = a.effect;
-        if !self.serial_granted(id, effect) {
-            return Err("当前会话未授权此操作".into());
+        if !offline && self.connected_for(id)?.generation() != generation {
+            return Err("串口会话已变更".into());
         }
-        let (panel, input) = match surface {
-            SerialSurface::Panel(key) => (Some(key.to_owned()), SERIAL_QUERY_INPUT),
-            SerialSurface::Toolbar | SerialSurface::Floating => (None, ""),
-        };
-        let command = a.command.clone();
-        self.invoke(id, &command, input)?;
+        if !self.serial_granted(id) {
+            return Err("当前扩展未激活或未授权串口操作".into());
+        }
+        let entry = self.entries[self.index(id)?].clone();
+        if !entry.enabled {
+            return Err("插件未启用".into());
+        }
+        let command = entry
+            .extensions()
+            .and_then(|ext| ext.execute.clone())
+            .ok_or_else(|| "插件未声明串口扩展执行能力".to_string())?;
+        let parsed: SerialExtensionInput = serde_json::from_str(input)
+            .map_err(|_| "无效的串口扩展执行输入".to_string())?;
+        if !parsed.valid() {
+            return Err("串口扩展执行输入字段无效".into());
+        }
+        let canonical = serde_json::to_string(&parsed).map_err(|error| error.to_string())?;
+        self.invoke_internal(
+            id,
+            &command,
+            &canonical,
+            None,
+            Some(crate::ExtensionJob::Execute { token, generation, offline }),
+        )?;
+        if offline {
+            return Ok(());
+        }
         self.serial.pending = Some(Call {
-            plugin: id.into(),
+            plugin: id.to_owned(),
+            token,
             generation,
-            call_id: self.sequence,
-            panel,
-            effect,
         });
-        Ok(self.sequence)
+        Ok(())
     }
 
-    pub(super) fn finish_serial(&mut self, call: Call, output: String) -> Result<String, String> {
-        if self.connected_for(&call.plugin)?.generation() != call.generation
-            || !self.serial_granted(&call.plugin, call.effect)
-        {
-            return Err("会话或授权已变更".into());
+    pub(super) fn finish_extension_call(
+        &mut self,
+        plugin: &str,
+        job: crate::ExtensionJob,
+        result: Result<String, String>,
+    ) -> ExtensionOutcome {
+        match job {
+            crate::ExtensionJob::Describe(token) => {
+                let result = result.and_then(|output| {
+                    let page: SerialPage = serde_json::from_str(&output)
+                        .map_err(|_| "无效的串口扩展页面".to_string())?;
+                    if !page.valid() {
+                        return Err("串口扩展页面字段无效".into());
+                    }
+                    Ok(page)
+                });
+                ExtensionOutcome::Page {
+                    plugin: plugin.to_owned(),
+                    token,
+                    result,
+                }
+            }
+            crate::ExtensionJob::Preview(token) => {
+                let result = result.and_then(|output| {
+                    let preview: SerialPreviewResult = serde_json::from_str(&output)
+                        .map_err(|_| "无效的串口扩展预览结果".to_string())?;
+                    if !preview.valid() {
+                        return Err("串口扩展预览结果字段无效".into());
+                    }
+                    Ok(preview)
+                });
+                ExtensionOutcome::Preview {
+                    plugin: plugin.to_owned(),
+                    token,
+                    result,
+                }
+            }
+            crate::ExtensionJob::Execute { token, generation, offline } => {
+                let pending = self
+                    .serial
+                    .pending_matches(plugin, token, generation);
+                if pending {
+                    self.serial.pending = None;
+                }
+                let session_ok = self.serial_granted(plugin) && (offline || (pending && self
+                    .connected_for(plugin)
+                    .is_ok_and(|access| access.generation() == generation)));
+                let result = match result {
+                    Ok(_output) if !session_ok => Err("会话或授权已变更".into()),
+                    Ok(output) => {
+                        let executed: Result<SerialExecuteResult, String> =
+                            serde_json::from_str(&output)
+                                .map_err(|_| "无效的串口扩展执行结果".to_string());
+                        match executed {
+                            Ok(value) if !value.valid() => Err("串口扩展执行结果字段无效".into()),
+                            other => other,
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                ExtensionOutcome::Execute {
+                    plugin: plugin.to_owned(),
+                    token,
+                    generation,
+                    result,
+                }
+            }
         }
-        let Some(panel) = call.panel else {
-            return Ok(output);
-        };
-        let target = self.entries[self.index(&call.plugin)?]
-            .extensions()
-            .and_then(|e| e.panels.iter().find(|p| p.id == panel))
-            .ok_or("面板已移除")?;
-        let mut result: SerialResult =
-            serde_json::from_str(&output).map_err(|_| "无效的串口查询结果")?;
-        if result.version != SERIAL_EXTENSION_VERSION || !valid_fields(&result.fields) {
-            return Err("串口查询结果版本或字段无效".into());
-        }
-        result.fields.retain(|[key, _]| target.fields.contains(key));
-        self.serial.ready = Some(SerialUpdate {
-            plugin: call.plugin,
-            generation: call.generation,
-            call_id: call.call_id,
-            panel,
-            fields: result.fields,
-        });
-        Ok("串口查询完成".into())
-    }
-
-    pub fn drain_serial(&mut self) -> Vec<SerialUpdate> {
-        self.serial
-            .ready
-            .take()
-            .filter(|u| {
-                self.access_for(&u.plugin)
-                    .is_some_and(|access| access.connected() && access.generation() == u.generation)
-            })
-            .into_iter()
-            .collect()
     }
 }

@@ -1,4 +1,4 @@
-use super::{BG, BLUE, DIM, GREEN, LINE, PANEL, TEXT};
+use super::{BG, BLUE, DIM, Direction, GREEN, LINE, PANEL, TEXT};
 use gpui::{App, Rgba, Window};
 use gpui_component::{Theme, ThemeMode};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,18 @@ pub(super) fn rgb(color: u32) -> Rgba {
     } else {
         color
     })
+}
+
+// RX/TX indicators are tiny 12px labels. Dark mode's pastel green and blue
+// stay distinct, while light mode uses a darker green and a warm orange so
+// the two directions do not collapse into two similar dark tones.
+pub(super) fn direction_color(direction: Direction) -> u32 {
+    match (is_light(), direction) {
+        (true, Direction::Rx) => 0x11783a,
+        (true, Direction::Tx) => 0xb7410f,
+        (false, Direction::Rx) => GREEN,
+        (false, Direction::Tx) => BLUE,
+    }
 }
 
 // Highlight rules and ANSI sequences can supply a matched pair of colors.
@@ -132,11 +144,35 @@ mod tests {
             0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
         }
         for bg in [BG, PANEL, 0x222832, 0x2b4028] {
-            for fg in [TEXT, DIM, GREEN, BLUE, 0xf1c27d, 0xff8989] {
+            for fg in [
+                TEXT,
+                DIM,
+                GREEN,
+                BLUE,
+                0xf1c27d,
+                0xff8989,
+                0x11783a,
+                0xb7410f,
+            ] {
                 let contrast =
                     (luminance(light_color(bg)) + 0.05) / (luminance(light_color(fg)) + 0.05);
                 assert!(contrast >= 4.5, "{fg:x} on {bg:x} has contrast {contrast}");
             }
         }
+    }
+
+    #[test]
+    fn direction_colors_keep_dark_palette_and_separate_light_indicators() {
+        LIGHT.set(false);
+        assert_eq!(direction_color(Direction::Rx), GREEN);
+        assert_eq!(direction_color(Direction::Tx), BLUE);
+
+        LIGHT.set(true);
+        let rx = direction_color(Direction::Rx);
+        let tx = direction_color(Direction::Tx);
+        assert_ne!(rx, tx);
+        assert_eq!(rgb(rx), gpui::rgb(0x11783a));
+        assert_eq!(rgb(tx), gpui::rgb(0xb7410f));
+        LIGHT.set(false);
     }
 }

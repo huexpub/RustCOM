@@ -13,7 +13,7 @@ pub(super) fn root() -> Option<PathBuf> {
         .map(|path| path.join("RustCOM"))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     schema: u32,
@@ -25,9 +25,15 @@ pub(super) struct Preferences {
     pub(super) binary: bool,
     pub(super) tx_hex: bool,
     pub(super) ending: usize,
+    #[serde(default = "default_tx_height")]
+    pub(super) tx_height: f32,
     pub(super) auto_updates: bool,
     pub(super) record_default: bool,
     pub(super) appearance: appearance::Mode,
+}
+
+fn default_tx_height() -> f32 {
+    TX_DEFAULT_HEIGHT
 }
 
 impl Default for Preferences {
@@ -42,6 +48,7 @@ impl Default for Preferences {
             binary: false,
             tx_hex: false,
             ending: 0,
+            tx_height: TX_DEFAULT_HEIGHT,
             auto_updates: true,
             record_default: false,
             appearance: Default::default(),
@@ -74,6 +81,11 @@ fn read(path: &Path) -> io::Result<Preferences> {
     }
     if !matches!(prefs.idle_ms, 0 | 10 | 20 | 50 | 100 | 200 | 500 | 1000) {
         prefs.idle_ms = 50;
+    }
+    if !prefs.tx_height.is_finite()
+        || !(TX_MIN_HEIGHT..=TX_MAX_HEIGHT).contains(&prefs.tx_height)
+    {
+        prefs.tx_height = TX_DEFAULT_HEIGHT;
     }
     if prefs.config.port.trim().is_empty() || prefs.config.baud == 0 {
         prefs.config = Config::default();
@@ -179,6 +191,7 @@ impl Desktop {
             binary: self.archive.live_binary(self.binary),
             tx_hex: self.tx_hex,
             ending: self.ending,
+            tx_height: self.tx_height.as_f32(),
             auto_updates: self.updates.automatic,
             record_default: self.record_default,
             appearance: self.appearance,
@@ -238,6 +251,7 @@ mod tests {
             binary: true,
             tx_hex: true,
             ending: 3,
+            tx_height: 220.,
             auto_updates: false,
             record_default: true,
             appearance: appearance::Mode::Light,
@@ -258,7 +272,7 @@ mod tests {
         assert!(read(&path).is_err());
         fs::write(
             &path,
-            r#"{"ending":100,"idle_ms":999,"binary":true,"profiles":{"COM1":{"port":"COM2"}},"update_url":"https://old.example/latest.json","auto_updates":false}"#,
+            r#"{"ending":100,"idle_ms":999,"tx_height":2.0,"binary":true,"profiles":{"COM1":{"port":"COM2"}},"update_url":"https://old.example/latest.json","auto_updates":false}"#,
         )
         .unwrap();
         let prefs = read(&path).unwrap();
@@ -266,6 +280,7 @@ mod tests {
         assert!(prefs.profiles.is_empty());
         assert_eq!(prefs.idle_ms, 50);
         assert_eq!(prefs.ending, 0);
+        assert_eq!(prefs.tx_height, TX_DEFAULT_HEIGHT);
         assert!(!prefs.record_default);
         assert!(!prefs.auto_updates);
     }

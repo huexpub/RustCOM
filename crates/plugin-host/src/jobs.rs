@@ -40,6 +40,8 @@ pub(super) struct Job {
     pub id: String,
     pub generation: Option<u64>,
     pub ui_request: Option<u64>,
+    decode_token: Option<u64>,
+    extension: Option<crate::ExtensionJob>,
     stop: Option<oneshot::Sender<()>>,
     panels: mpsc::Receiver<Panel>,
     worker: JoinHandle<Result<String, String>>,
@@ -102,12 +104,28 @@ impl Job {
             id,
             generation,
             ui_request,
+            decode_token: None,
+            extension: None,
             stop: Some(cancel),
             panels,
             worker,
         })
     }
-    pub fn collect(&mut self, out: &mut Vec<Update>) {
+    pub fn with_decode(mut self, token: u64) -> Self {
+        self.decode_token = Some(token);
+        self
+    }
+    pub fn decode_token(&self) -> Option<u64> {
+        self.decode_token
+    }
+    pub fn with_extension(mut self, job: crate::ExtensionJob) -> Self {
+        self.extension = Some(job);
+        self
+    }
+    pub fn extension(&self) -> Option<crate::ExtensionJob> {
+        self.extension
+    }
+    pub fn collect(&mut self, out: &mut Vec<Update>, observer: bool) {
         if self.stop.is_none() {
             return;
         }
@@ -118,6 +136,7 @@ impl Job {
             out.push(Update {
                 plugin: self.id.clone(),
                 generation: self.generation.unwrap_or_default(),
+                observer,
                 panel,
             });
         }

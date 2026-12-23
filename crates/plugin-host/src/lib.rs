@@ -1,13 +1,18 @@
 //! Local, opt-in process plugins. No serial API is exposed in protocol v1.
 mod serial;
 pub use rustcom_plugin_api::{
-    SerialAction, SerialDetection, SerialEffect, SerialExtensions, SerialPanel, SerialUsbMatch,
-    UiAction, UiActionContribution, UiConnectionState, UiContributions, UiDataBits, UiDocument,
-    UiFlowControl, UiHostAction, UiHostState, UiKeyValue, UiNode, UiParity, UiPortOption,
-    UiPresentation, UiSidebarPanel, UiSlot, UiStopBits, UiTabContribution, UiTabItem, UiThemeMode,
-    UiTone,
+    MAX_DECODE_BYTES, MAX_EXTENSION_FRAME_BYTES, SERIAL_DECODE_VERSION, SERIAL_DESCRIPTOR_VERSION,
+    SERIAL_EXTENSION_INPUT_VERSION, SERIAL_EXECUTE_VERSION, SERIAL_PAGE_VERSION,
+    SERIAL_PREVIEW_VERSION, SerialDecode, SerialDecodeField, SerialDecodeInput,
+    SerialDecodeResult, SerialDetection, SerialExecuteResult, SerialExtensionInput,
+    SerialExtensionKind, SerialExtensions, SerialFieldCondition, SerialFieldKind, SerialPage,
+    SerialPreviewResult,
+    SerialQuickAction, SerialRequestField, SerialRequestTemplate, SerialResultField,
+    SerialSelectOption, SerialUsbMatch, UiAction, UiActionContribution, UiConnectionState,
+    UiContributions, UiDataBits, UiDocument, UiFlowControl, UiHostAction, UiHostState,
+    UiKeyValue, UiNode, UiParity, UiPortOption, UiPresentation, UiSidebarPanel, UiSlot,
+    UiStopBits, UiTabContribution, UiTabItem, UiThemeMode, UiTone,
 };
-pub use serial::SerialUpdate;
 mod jobs;
 pub mod package;
 pub mod updates;
@@ -15,7 +20,7 @@ pub use package::{BUILT_IN_PUBLISHER_KEY, PACKAGE_PLATFORM, PackagePreview, Perm
 mod process;
 use jobs::{Job, Task};
 use rustcom_core::Access;
-use rustcom_plugin_api::Panel;
+pub use rustcom_plugin_api::Panel;
 use std::collections::HashMap;
 use std::fs;
 use std::thread::JoinHandle;
@@ -26,10 +31,40 @@ pub use rustcom_plugin_api::{Command, Field, FieldKind, Group};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SerialSurface<'a> {
-    Panel(&'a str),
-    Toolbar,
-    Floating,
+pub enum ExtensionJob {
+    Describe(u64),
+    Preview(u64),
+    Execute { token: u64, generation: u64, offline: bool },
+}
+
+#[derive(Clone, Debug)]
+pub enum ExtensionOutcome {
+    Page {
+        plugin: String,
+        token: u64,
+        result: Result<SerialPage, String>,
+    },
+    Preview {
+        plugin: String,
+        token: u64,
+        result: Result<SerialPreviewResult, String>,
+    },
+    Execute {
+        plugin: String,
+        token: u64,
+        generation: u64,
+        result: Result<SerialExecuteResult, String>,
+    },
+}
+
+impl ExtensionOutcome {
+    pub fn plugin(&self) -> &str {
+        match self {
+            Self::Page { plugin, .. }
+            | Self::Preview { plugin, .. }
+            | Self::Execute { plugin, .. } => plugin,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -41,7 +76,8 @@ pub struct Plugin {
     pub enabled: bool,
     pub commands: Vec<Command>,
     pub capabilities: Vec<String>,
-    pub tab: String,
+    /// Dedicated navigation-page label. `None` means the plugin has no own page.
+    pub tab: Option<String>,
     pub groups: Vec<Group>,
     pub serial_extensions: Option<SerialExtensions>,
     pub ui_presentation: UiPresentation,
@@ -52,6 +88,13 @@ pub struct Update {
     pub plugin: String,
     pub generation: u64,
     pub panel: Panel,
+    pub observer: bool,
+}
+#[derive(Clone, Debug)]
+pub struct DecodeOutcome {
+    pub plugin: String,
+    pub token: u64,
+    pub result: Result<SerialDecodeResult, String>,
 }
 #[derive(Clone, Debug)]
 pub enum RuntimeUiEvent {
@@ -116,6 +159,8 @@ pub struct Host {
     completed: Vec<Update>,
     serial: serial::State,
     ui_jobs: HashMap<String, UiJob>,
+    decode_completed: Vec<DecodeOutcome>,
+    extension_completed: Vec<ExtensionOutcome>,
 }
 impl Host {
     pub fn update_sources(&self) -> Vec<(String, String, String)> {
@@ -223,6 +268,8 @@ impl Host {
             completed: vec![],
             serial: serial::State::default(),
             ui_jobs: HashMap::new(),
+            decode_completed: Vec::new(),
+            extension_completed: Vec::new(),
         })
     }
     pub fn list(&self) -> Vec<Plugin> {
@@ -238,7 +285,7 @@ impl Host {
                     enabled: e.enabled,
                     commands: m.commands.clone(),
                     capabilities: m.capabilities.clone(),
-                    tab: m.tab_label(),
+                    tab: m.tab.clone(),
                     groups: m.groups.clone(),
                     serial_extensions: e.extensions().cloned(),
                     ui_presentation: m.ui_presentation,
@@ -550,8 +597,17 @@ impl Host {
             }
         }
         self.unobserve(id);
-        self.serial.forget(id);
+        // A terminal rebind stops the subscription, but offline rule edits and
+        // their activation are independent of the serial session.
+        let offline = self.observer_extension(id);
+        if !offline {
+            self.serial.forget(id);
+        }
         self.completed.retain(|update| update.plugin != id);
+        self.decode_completed.retain(|outcome| outcome.plugin != id);
+        if !offline {
+            self.extension_completed.retain(|outcome| outcome.plugin() != id);
+        }
     }
     pub fn invoke(&mut self, id: &str, command: &str, input: &str) -> Result<(), String> {
         self.invoke_with_ui_request(id, command, input, None)
@@ -575,6 +631,17 @@ impl Host {
         command: &str,
         input: &str,
         ui_request: Option<u64>,
+    ) -> Result<(), String> {
+        self.invoke_internal(id, command, input, ui_request, None)
+    }
+
+    fn invoke_internal(
+        &mut self,
+        id: &str,
+        command: &str,
+        input: &str,
+        ui_request: Option<u64>,
+        extension: Option<ExtensionJob>,
     ) -> Result<(), String> {
         if self.jobs.iter().any(|job| job.id == id) {
             return Err("请等待当前插件结束".into());
@@ -628,7 +695,7 @@ impl Host {
             command: command.into(),
             input: input.into(),
         };
-        let job = Job::start_with_ticket(
+        let mut job = Job::start_with_ticket(
             pending,
             entry,
             Task::Command {
@@ -640,6 +707,9 @@ impl Host {
             &self.path,
             ui_request,
         )?;
+        if let Some(extension) = extension {
+            job = job.with_extension(extension);
+        }
         self.jobs.push(job);
         Ok(())
     }
@@ -906,6 +976,9 @@ impl Host {
         self.stop_ui(id);
         self.plugin_access.remove(id);
         self.completed.retain(|update| update.plugin != id);
+        self.decode_completed.retain(|outcome| outcome.plugin != id);
+        self.extension_completed
+            .retain(|outcome| outcome.plugin() != id);
     }
     pub fn running(&self) -> Option<&str> {
         self.jobs.first().map(|job| job.id.as_str())
@@ -928,31 +1001,109 @@ impl Host {
             }
         }
     }
+    /// Start an offline extension decoder invocation for a clicked log record.
+    ///
+    /// The plugin must declare `serial_extensions.decode.command` pointing to a
+    /// zero-field non-serial manifest command. Results are collected separately
+    /// from normal command/extension jobs and returned by [`Host::drain_decodes`].
+    pub fn invoke_decode(&mut self, id: &str, token: u64, input: &str) -> Result<(), String> {
+        if self.jobs.iter().any(|job| job.id == id) {
+            return Err("请等待当前插件结束".into());
+        }
+        let entry = self.entries[self.index(id)?].clone();
+        if !entry.enabled {
+            return Err("插件未启用".into());
+        }
+        let command = entry
+            .extensions()
+            .and_then(|ext| ext.decode.as_ref())
+            .map(|decode| decode.command.clone())
+            .ok_or_else(|| "插件未声明有效的串口解码能力".to_string())?;
+        if input.len() > MAX_INPUT {
+            return Err("输入超过 8192 字节".into());
+        }
+        let cmd = entry
+            .manifest
+            .commands
+            .iter()
+            .find(|c| c.id == command)
+            .ok_or("未声明的解码命令")?;
+        let timeout_secs = cmd.timeout_secs.unwrap_or(10);
+        self.sequence += 1;
+        let request = rustcom_plugin_api::Request::Invoke {
+            id: self.sequence,
+            command,
+            input: input.into(),
+        };
+        let job = Job::start_with_ticket(
+            None,
+            entry,
+            Task::Command {
+                request,
+                binding: None,
+                usb_jtag: false,
+                timeout_secs,
+            },
+            &self.path,
+            None,
+        )?
+        .with_decode(token);
+        self.jobs.push(job);
+        Ok(())
+    }
+    pub fn drain_decodes(&mut self) -> Vec<DecodeOutcome> {
+        std::mem::take(&mut self.decode_completed)
+    }
+    pub fn drain_extensions(&mut self) -> Vec<ExtensionOutcome> {
+        std::mem::take(&mut self.extension_completed)
+    }
     pub fn poll(&mut self) -> Option<(String, Result<String, String>)> {
-        let index = self.jobs.iter().position(|job| job.done())?;
-        let mut job = self.jobs.remove(index);
-        let id = job.id.clone();
-        let mut updates = vec![];
-        job.collect(&mut updates);
-        let ui_request = job.ui_request;
-        let result = job.join();
-        let result = if self.serial.pending_matches(&id) {
-            let call = self.serial.pending.take().unwrap();
-            result.and_then(|output| self.finish_serial(call, output))
-        } else {
+        loop {
+            let index = self.jobs.iter().position(|job| job.done())?;
+            let mut job = self.jobs.remove(index);
+            let id = job.id.clone();
+            let mut updates = vec![];
+            job.collect(&mut updates, false);
+            let ui_request = job.ui_request;
+            let decode_token = job.decode_token();
+            let extension = job.extension();
+            let result = job.join();
+            if let Some(extension) = extension {
+                if matches!(extension, ExtensionJob::Execute { .. }) && result.is_ok() {
+                    self.completed.extend(updates);
+                }
+                let outcome = self.finish_extension_call(&id, extension, result);
+                self.extension_completed.push(outcome);
+                continue;
+            }
+            if let Some(token) = decode_token {
+                let result = result.and_then(|output| {
+                    let decoded: SerialDecodeResult = serde_json::from_str(&output)
+                        .map_err(|_| "无效的串口解码结果".to_string())?;
+                    if !decoded.valid() {
+                        return Err("串口解码结果字段无效".into());
+                    }
+                    Ok(decoded)
+                });
+                self.decode_completed.push(DecodeOutcome {
+                    plugin: id,
+                    token,
+                    result,
+                });
+                continue;
+            }
             if result.is_ok() {
                 self.completed.extend(updates);
             }
-            result
-        };
-        if let Some(request) = ui_request {
-            let (ok, output) = match &result {
-                Ok(output) => (true, output.clone()),
-                Err(error) => (false, error.clone()),
-            };
-            let _ = self.ui_command_result(&id, request, ok, output);
+            if let Some(request) = ui_request {
+                let (ok, output) = match &result {
+                    Ok(output) => (true, output.clone()),
+                    Err(error) => (false, error.clone()),
+                };
+                let _ = self.ui_command_result(&id, request, ok, output);
+            }
+            return Some((id, result));
         }
-        Some((id, result))
     }
     pub fn drain(&mut self) -> Vec<Update> {
         self.stopping.retain(|job| !job.done());
@@ -962,7 +1113,7 @@ impl Host {
             if job.done() {
                 ended.push(id.clone());
             }
-            job.collect(&mut out);
+            job.collect(&mut out, true);
         }
         for id in ended {
             if let Some(job) = self.observers.remove(&id) {
@@ -971,6 +1122,7 @@ impl Host {
                 out.push(Update {
                     plugin: id,
                     generation,
+                    observer: true,
                     panel: Panel {
                         logs: vec![format!("观察停止 · {reason}")],
                         ..Panel::default()

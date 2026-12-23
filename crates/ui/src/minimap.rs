@@ -335,7 +335,7 @@ impl Desktop {
             let y = i as f32 * step + (step - h) / 2.;
             if self.binary {
                 let block = &self.blocks.blocks()[row];
-                let color = if block.dir == Direction::Rx { GREEN } else { BLUE };
+                let color = appearance::direction_color(block.dir);
                 push(4., y, (block.bytes.len().min(32) * 2) as f32, color);
                 continue;
             }
@@ -349,11 +349,7 @@ impl Desktop {
             let text = painted
                 .map(|p| p.text.as_str())
                 .unwrap_or_else(|| block.text.split('\n').nth(line).unwrap_or(""));
-            let direction = if block.dir == Direction::Rx {
-                GREEN
-            } else {
-                BLUE
-            };
+            let direction = appearance::direction_color(block.dir);
             push(2., y, 2., direction);
             let mut spans = painted.into_iter().flat_map(|p| &p.spans).peekable();
             let mut run = None;
@@ -374,7 +370,7 @@ impl Desktop {
                     .unwrap_or(if block.dir == Direction::Rx {
                         DIM
                     } else {
-                        BLUE
+                        appearance::direction_color(Direction::Tx)
                     });
                 let next = (!ch.is_whitespace()).then_some(fg);
                 if next != run {

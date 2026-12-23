@@ -19,7 +19,11 @@ impl Desktop {
         if !Self::plugin_requires_serial(plugin) {
             return None;
         }
-        let state = self.plugins.ports.get(id);
+        let state = if plugin.tab.is_some() {
+            self.plugins.ports.get(id)
+        } else {
+            None
+        };
         match state.map(|state| (&state.choice, &state.lease)) {
             Some((ports::PortChoice::Port(port), Some(lease))) if ports::same_port(lease, port) => {
                 self.hub
@@ -81,6 +85,8 @@ impl Desktop {
     pub(crate) fn update_plugins(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.bind_plugins();
         let done = self.plugins.poll();
+        let outcomes = std::mem::take(&mut self.plugins.pending_extension_outcomes);
+        changed |= self.apply_extension_outcomes(outcomes);
 
         let mut actions: Vec<(String, u64, rustcom_plugin_host::UiHostAction)> = Vec::new();
         let mut new_windows: Vec<String> = Vec::new();
@@ -106,6 +112,7 @@ impl Desktop {
                 if !enabled {
                     continue;
                 }
+                changed |= self.receive_observer_panel(&update);
                 let panel_for_ui =
                     embedded.contains(&update.plugin).then(|| update.panel.clone());
                 self.plugins
@@ -260,8 +267,10 @@ impl Desktop {
         }
         self.refresh_embedded_states(&forced_states);
 
+        changed |= self.drive_extensions();
+
         changed |= self.plugins.tools.refresh(std::time::Instant::now());
-        if changed {
+        if done || changed {
             self.remeasure_annotations();
         }
         let redirected = self.sync_plugin_selection();

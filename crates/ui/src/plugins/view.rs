@@ -97,7 +97,9 @@ impl Desktop {
             .child(
                 muted(format!(
                     "ID  {}    ·    导航标签  {}    ·    来源  {}",
-                    plugin.id, plugin.tab, plugin.source
+                    plugin.id,
+                    plugin.tab.as_deref().unwrap_or("无独立页"),
+                    plugin.source
                 ))
                 .truncate(),
             );

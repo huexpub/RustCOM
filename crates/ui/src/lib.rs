@@ -2,7 +2,8 @@
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, TitleBar,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    tooltip::Tooltip,
 };
 use rustcom_core::{
     self as uart, Config, DataBits, Direction, Event, FlowControl, Parity, PushResult, Session,
@@ -50,6 +51,10 @@ const BAUD: [u32; 12] = [
     1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 1500000,
 ];
 const END: [(&str, &str); 4] = [("无", ""), ("LF", "\n"), ("CR", "\r"), ("CRLF", "\r\n")];
+const TX_DEFAULT_HEIGHT: f32 = 148.;
+const TX_MIN_HEIGHT: f32 = 118.;
+const TX_MAX_HEIGHT: f32 = 1200.;
+const TX_MAX_VIEWPORT_FRACTION: f32 = 0.62;
 const EXCLUDE_BLUETOOTH: &str = "蓝牙|Bluetooth|BTHENUM";
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Page {
@@ -134,7 +139,7 @@ struct Desktop {
     stats: uart::SessionStats,
     status: Status,
     closing: bool,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     filter_include: Entity<InputState>,
     filter_exclude: Entity<InputState>,
     port_filter: uart::PortFilter,
@@ -153,6 +158,8 @@ struct Desktop {
     binary: bool,
     tx_hex: bool,
     ending: usize,
+    tx_height: Pixels,
+    tx_resize_origin: Option<(Pixels, Pixels)>,
     dtr: bool,
     rts: bool,
     hex_scroll: ListState,

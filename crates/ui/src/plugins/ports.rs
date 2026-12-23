@@ -80,6 +80,14 @@ impl Desktop {
     }
 
     pub(super) fn plugin_port_choice(&self, id: &str) -> PortChoice {
+        if self
+            .plugins
+            .entries
+            .iter()
+            .any(|plugin| plugin.id == id && plugin.tab.is_none())
+        {
+            return PortChoice::Follow;
+        }
         self.plugins
             .ports
             .get(id)
@@ -87,7 +95,12 @@ impl Desktop {
     }
 
     pub(crate) fn plugin_port_info(&self, plugin: &Plugin) -> PluginPortInfo {
-        let state = self.plugins.ports.get(&plugin.id);
+        // Plugins without an own page cannot choose a port in-app.
+        let state = if plugin.tab.is_some() {
+            self.plugins.ports.get(&plugin.id)
+        } else {
+            None
+        };
         match state.map(|state| (&state.choice, &state.lease)) {
             Some((PortChoice::Port(port), Some(lease))) if same_port(lease, port) => {
                 if let Some(snapshot) = self.hub.snapshot(port) {
@@ -104,11 +117,10 @@ impl Desktop {
                                     .iter()
                                     .find(|other| &other.id == id)
                                     .map(|other| {
-                                        if other.tab.trim().is_empty() {
-                                            other.name.clone()
-                                        } else {
-                                            other.tab.clone()
-                                        }
+                                        other
+                                            .tab
+                                            .clone()
+                                            .unwrap_or_else(|| other.name.clone())
                                     })
                                     .unwrap_or_else(|| id.clone()),
                             );
@@ -178,19 +190,6 @@ impl Desktop {
         }
         add_port(&mut names, uart::DEMO);
         names
-    }
-
-    pub(super) fn plugin_session_busy(&self, plugin: &Plugin) -> bool {
-        let info = self.plugin_port_info(plugin);
-        if info.follow {
-            self.owner.is_some() || self.pending != 0
-        } else if info.leased {
-            self.hub
-                .session(&info.port)
-                .is_some_and(|session| session.owner().is_some() || session.pending() != 0)
-        } else {
-            false
-        }
     }
 
     pub(crate) fn select_plugin_port(
@@ -543,6 +542,13 @@ impl Desktop {
             .iter()
             .map(|plugin| plugin.id.clone())
             .collect();
+        let follow_only: BTreeSet<String> = self
+            .plugins
+            .entries
+            .iter()
+            .filter(|plugin| plugin.tab.is_none())
+            .map(|plugin| plugin.id.clone())
+            .collect();
         let stale: Vec<String> = self
             .plugins
             .ports
@@ -561,13 +567,19 @@ impl Desktop {
             .plugins
             .ports
             .iter()
-            .filter(|(id, _)| !enabled.contains(*id))
+            .filter(|(id, _)| !enabled.contains(*id) || follow_only.contains(*id))
             .filter_map(|(id, state)| state.lease.clone().map(|port| (id.clone(), port)))
             .collect();
         for (id, port) in release {
             self.hub.release(&port, &PortConsumer::Plugin(id.clone()));
             if let Some(state) = self.plugins.ports.get_mut(&id) {
                 state.lease = None;
+            }
+        }
+        for id in follow_only {
+            if let Some(state) = self.plugins.ports.get_mut(&id) {
+                state.choice = PortChoice::Follow;
+                state.config = None;
             }
         }
         let mut attach = Vec::new();

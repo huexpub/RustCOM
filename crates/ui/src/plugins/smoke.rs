@@ -9,31 +9,21 @@ const DEMO_MANIFEST: &str = r#"{
   "name": "扩展测试",
   "tab": "扩展",
   "version": "1.0.0",
-  "api_min": 6,
-  "api_max": 6,
+  "api_min": 8,
+  "api_max": 8,
   "entry": "extension-fixture.exe",
   "capabilities": ["command", "serial.observe", "serial.exchange", "serial.control", "serial.stream", "serial.configure"],
   "serial_extensions": {
-    "version": 2,
+    "version": 4,
+    "describe": "extension_describe",
+    "preview": "extension_preview",
+    "execute": "extension_execute",
+    "decode": {"command": "extension_decode"},
     "detection": {
       "title": "回环测试设备",
       "rx_patterns": ["^AT$"],
       "usb": [{"vid": "1234", "pid": "5678"}]
-    },
-    "floating": ["restart"],
-    "panels": [{
-      "id": "device",
-      "title": "设备信息",
-      "view": "key_value",
-      "fields": ["status"],
-      "initial": [["status", "—"]],
-      "actions": ["refresh"]
-    }],
-    "actions": [
-      {"id": "refresh", "command": "status", "effect": "query"},
-      {"id": "restart", "command": "restart", "effect": "control"}
-    ],
-    "toolbar": ["restart"]
+    }
   },
   "groups": [{
     "title": "常用操作",
@@ -44,7 +34,11 @@ const DEMO_MANIFEST: &str = r#"{
     {"id": "status", "title": "读取状态", "serial": true, "group": "常用操作", "timeout_secs": 30},
     {"id": "restart", "title": "重启设备", "serial": true, "group": "常用操作", "timeout_secs": 30},
     {"id": "clear", "title": "清空数据", "serial": false, "group": "常用操作", "confirm": "将清空测试数据", "timeout_secs": 120},
-    {"id": "write_sample", "title": "写入样例", "serial": false, "group": "常用操作", "timeout_secs": 120, "fields": [{"id": "target", "label": "目标文件", "kind": "file", "default": "", "placeholder": "选择样例文件"}]}
+    {"id": "write_sample", "title": "写入样例", "serial": false, "group": "常用操作", "timeout_secs": 120, "fields": [{"id": "target", "label": "目标文件", "kind": "file", "default": "", "placeholder": "选择样例文件"}]},
+    {"id": "extension_describe", "title": "扩展页面描述", "serial": false, "group": "常用操作", "timeout_secs": 10},
+    {"id": "extension_preview", "title": "扩展预览", "serial": false, "group": "常用操作", "timeout_secs": 10},
+    {"id": "extension_execute", "title": "扩展执行", "serial": true, "group": "常用操作", "timeout_secs": 30},
+    {"id": "extension_decode", "title": "扩展解析", "serial": false, "group": "常用操作", "timeout_secs": 10}
   ]
 }"#;
 
@@ -107,14 +101,22 @@ fn main() {
             "invoke" => {
                 let id = value(&line, "id").unwrap_or("1");
                 let command = value(&line, "command").unwrap_or("");
-                if command == "status" {
+                if command == "extension_describe" {
+                    let payload = r#"{"version":1,"title":"扩展测试","description":"声明式扩展测试页面","quick_actions":[{"id":"quick_status","label":"读取状态","icon":"info"}],"requests":[{"id":"demo_request","label":"参数请求","preview":true,"submit_label":"发送","fields":[{"id":"text","label":"文本","kind":"text","default":"AT"},{"id":"enabled","label":"开关","kind":"switch","default":"false"}]}]}"#;
+                    send(&format!("{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}", payload));
+                } else if command == "extension_preview" {
+                    let payload = r#"{"version":1,"valid":true,"title":"模拟帧","summary":"演示预览","hex":"01 03 00 00 00 01 84 0A"}"#;
+                    send(&format!("{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}", payload));
+                } else if command == "extension_execute" {
+                    let payload = r#"{"version":1,"title":"模拟执行","summary":"[模拟] 扩展操作完成","fields":[{"name":"status","value":"运行"}],"logs":["模拟扩展执行"]}"#;
+                    send(&format!("{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}", payload));
+                } else if command == "extension_decode" {
+                    let payload = r#"{"version":2,"applicable":true,"title":"模拟解析","summary":"DEMO","fields":[{"name":"类型","value":"演示","raw":"01","offset":0,"length":1}]}"#;
+                    send(&format!("{{\"type\":\"result\",\"id\":{id},\"output\":{:?}}}", payload));
+                } else if command == "status" {
                     send(&format!("{{\"type\":\"view\",\"id\":{id},\"panel\":{{\"title\":\"设备信息\",\"rows\":[[\"status\",\"运行\"],[\"来源\",\"模拟\"]],\"logs\":[\"读取状态完成\"]}}}}"));
                     send(&format!("{{\"type\":\"exchange\",\"id\":{id},\"tx\":\"01\",\"until\":\"\",\"timeout_ms\":1000}}"));
-                    if line.contains("serial_extensions") {
-                        send(&format!("{{\"type\":\"result\",\"id\":{id},\"output\":\"{{\\\"version\\\":1,\\\"fields\\\":[[\\\"status\\\",\\\"运行\\\"]]}}\"}}"));
-                    } else {
-                        send(&format!("{{\"type\":\"result\",\"id\":{id},\"output\":\"[模拟] 状态已读取\"}}"));
-                    }
+                    send(&format!("{{\"type\":\"result\",\"id\":{id},\"output\":\"[模拟] 状态已读取\"}}"));
                 } else if command == "restart" {
                     send(&format!("{{\"type\":\"result\",\"id\":{id},\"output\":\"[模拟] 重启设备完成\"}}"));
                 } else if command == "clear" {
@@ -261,7 +263,7 @@ impl Desktop {
         else {
             return;
         };
-        let tab = plugin.tab.clone();
+        let tab = plugin.tab.clone().expect("CRC fixture has a tab");
         assert!(!tab.is_empty());
         assert!(
             self.enabled_plugin_tabs()
@@ -308,7 +310,7 @@ impl Desktop {
         else {
             return;
         };
-        assert_eq!(plugin.tab, "扩展");
+        assert_eq!(plugin.tab.as_deref(), Some("扩展"));
         assert!(
             self.enabled_plugin_tabs()
                 .iter()

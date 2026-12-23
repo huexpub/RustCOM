@@ -12,7 +12,7 @@
 
 - 主体框架、协议、SDK、UI 和 `examples/` 下的公共示例属于公开仓库。
 - 私有工具插件请放在独立私有仓库开发，通过 `.rcom-plugin` 安装，不要向公开仓库提交私有业务代码或签名私钥。
-- 新插件建议先阅读[插件开发指南](docs/plugin-guide.md)，并通过 Rust SDK 或 Python 标准库客户端接入。
+- 新插件建议先阅读[插件开发指南](docs/plugin-guide.md)、[主体框架与插件架构](docs/architecture.md)、[插件与扩展契约速查](docs/plugin-extension-contract.md)与[协议参考](docs/protocol.md)，并通过 Rust SDK 或 Python 标准库客户端接入。
 - 写接口、清单或协议字段时要考虑旧版本插件兼容；破坏性变更请在 PR 中说明。
 
 ## 本地检查
