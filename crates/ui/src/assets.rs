@@ -8,6 +8,7 @@ impl AssetSource for AppAssets {
             "icons/info.svg" => Some(include_bytes!("../assets/icons/info.svg").as_slice()),
             "icons/search.svg" => Some(include_bytes!("../assets/icons/search.svg").as_slice()),
             "icons/refresh.svg" => Some(include_bytes!("../assets/icons/refresh.svg").as_slice()),
+            "icons/voice.svg" => Some(include_bytes!("../assets/icons/voice.svg").as_slice()),
             _ => None,
         };
         if let Some(asset) = asset {
@@ -23,6 +24,7 @@ impl AssetSource for AppAssets {
             "icons/info.svg",
             "icons/search.svg",
             "icons/refresh.svg",
+            "icons/voice.svg",
         ] {
             if asset.starts_with(path) {
                 assets.push(asset.into());

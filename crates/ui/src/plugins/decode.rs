@@ -647,6 +647,9 @@ mod tests {
         Plugin {
             id: id.into(),
             name: id.into(),
+            description: String::new(),
+            short_name: None,
+            icon: None,
             version: "0.1.0".into(),
             source: "test".into(),
             enabled: true,

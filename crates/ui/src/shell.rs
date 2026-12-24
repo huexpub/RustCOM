@@ -63,6 +63,7 @@ impl Desktop {
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         image: Option<&'static [u8]>,
+        icon_path: Option<String>,
         active: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
@@ -70,7 +71,7 @@ impl Desktop {
         let icon = match image {
             Some(data) => svg().data(data).size(px(23.)).text_color(rgb(color)),
             None => svg()
-                .path("icons/puzzle.svg")
+                .path(icon_path.unwrap_or_else(|| "icons/puzzle.svg".into()))
                 .size(px(23.))
                 .text_color(rgb(color)),
         };
@@ -139,6 +140,7 @@ impl Desktop {
                         ("nav", 0usize),
                         "串口",
                         Some(include_bytes!("../assets/terminal.svg").as_slice()),
+                        None,
                         self.page == Page::Terminal,
                         |s, _, cx| s.navigate(Page::Terminal, cx),
                     ));
@@ -148,6 +150,7 @@ impl Desktop {
                     let label = plugin
                         .and_then(|plugin| plugin.tab.clone())
                         .unwrap_or_else(|| id.clone());
+                    let icon_path = plugin.map(|plugin| plugin_icon_path(plugin.icon.as_deref()));
                     let active = self.page == Page::Plugin(id.clone());
                     let target = Page::Plugin(id.clone());
                     scroll = scroll.child(Self::nav_item(
@@ -155,6 +158,7 @@ impl Desktop {
                         SharedString::from(format!("plugin-nav-{id}")),
                         label,
                         None,
+                        icon_path,
                         active,
                         move |s, _, cx| s.navigate(target.clone(), cx),
                     ));
@@ -165,6 +169,7 @@ impl Desktop {
                         ("nav", 1usize),
                         "历史",
                         Some(include_bytes!("../assets/history.svg").as_slice()),
+                        None,
                         self.page == Page::History,
                         |s, _, cx| s.navigate(Page::History, cx),
                     ));
@@ -175,6 +180,7 @@ impl Desktop {
                         ("nav", 2usize),
                         "插件",
                         Some(include_bytes!("../assets/plugins.svg").as_slice()),
+                        None,
                         self.page == Page::Plugins,
                         |s, _, cx| s.navigate(Page::Plugins, cx),
                     ));
@@ -196,6 +202,7 @@ impl Desktop {
                 ("nav", 3usize),
                 "设置",
                 Some(include_bytes!("../assets/settings.svg").as_slice()),
+                None,
                 self.page == Page::Settings,
                 |s, _, cx| s.navigate(Page::Settings, cx),
             ))

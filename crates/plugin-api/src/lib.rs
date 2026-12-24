@@ -115,6 +115,15 @@ pub struct Manifest {
     pub schema: u32,
     pub id: String,
     pub name: String,
+    /// Optional short feature summary shown in the extension header before activation.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Optional short display name for navigation/extension labels (up to 12 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_name: Option<String>,
+    /// Optional SVG icon name used for navigation tabs, extension tabs and toolbar slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub version: String,
     pub api_min: u32,
     pub api_max: u32,
@@ -157,6 +166,12 @@ fn label(s: &str) -> bool {
 fn text_ok(s: &str, max: usize) -> bool {
     s.chars().count() <= max && !s.chars().any(char::is_control)
 }
+fn icon_name(value: &str) -> bool {
+    (1..=32).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+}
 impl Manifest {
     pub fn tab_label(&self) -> Option<&str> {
         self.tab.as_deref()
@@ -186,12 +201,18 @@ impl Manifest {
         if !identifier(&self.id)
             || !label(&self.name)
             || semver::Version::parse(&self.version).is_err()
+            || !text_ok(&self.description, 256)
+            || self.icon.as_deref().is_some_and(|icon| !icon_name(icon))
+            || self
+                .short_name
+                .as_deref()
+                .is_some_and(|s| !label(s) || s.trim().chars().count() > 12)
             || self
                 .tab
                 .as_deref()
                 .is_some_and(|s| !label(s) || s.trim().chars().count() > 12)
         {
-            return Err("无效的插件 ID、名称、tab 或版本".into());
+            return Err("无效的插件 ID、名称、短名称、图标、tab 或版本".into());
         }
         // v1 permits only a single package-local executable, never a shell command.
         if !identifier(&self.entry) || !self.entry.ends_with(".exe") {
@@ -538,6 +559,9 @@ mod tests {
             schema: 1,
             id: "test.mod".into(),
             name: "Test".into(),
+            description: String::new(),
+            short_name: None,
+            icon: None,
             version: "1.0.0".into(),
             api_min: api.0,
             api_max: api.1,
@@ -584,6 +608,19 @@ mod tests {
                 .is_err()
         );
         assert!(manifest((1, 1), &["command"], false).validate().is_ok());
+    }
+
+    #[test]
+    fn manifest_icon_and_short_name_are_validated() {
+        let mut m = manifest((8, 8), &["command"], false);
+        m.short_name = Some("TTS".into());
+        m.icon = Some("voice".into());
+        assert!(m.validate().is_ok());
+        m.icon = Some("Bad Icon".into());
+        assert!(m.validate().is_err());
+        m.icon = Some("voice".into());
+        m.short_name = Some("超过十二个字符的短名称测试".into());
+        assert!(m.validate().is_err());
     }
 
     #[test]

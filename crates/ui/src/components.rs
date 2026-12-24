@@ -26,6 +26,21 @@ pub(super) fn icon(id: &'static str) -> Svg {
         .text_color(rgb(DIM))
 }
 
+/// Resolve a plugin-declared SVG icon name (manifest `icon`), falling back to
+/// the generic extension plug icon when missing or unknown.
+pub(super) fn plugin_icon_path(icon: Option<&str>) -> String {
+    let name = icon.unwrap_or("plug-zap");
+    let path = format!("icons/{name}.svg");
+    if matches!(
+        gpui::AssetSource::load(&crate::AppAssets, &path),
+        Ok(Some(_))
+    ) {
+        path
+    } else {
+        "icons/plug-zap.svg".into()
+    }
+}
+
 impl Desktop {
     pub(super) fn button(
         cx: &Context<Self>,

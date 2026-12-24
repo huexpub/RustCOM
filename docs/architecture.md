@@ -74,7 +74,7 @@
 
 - 顶层 `tab` 才代表左侧导航入口，名称最多 12 字符；API v7 `contributes.tabs` 只属于插件页内部的二级页签，不能代替顶层 `tab`。
 - 仅扩展页插件没有端口选择控件，也不能固定其他端口；声明 `tab` 的插件可以在自有页选择跟随串口页或固定端口，固定到其他端口时其扩展不会显示在当前串口页扩展栏。
-- 扩展标签即使未激活也展示完整页面内容，但所有输入、预览与执行处于禁用态；用户点击标签图标显式激活后才获得串口授权与执行能力。支持多插件同时激活，且激活/关闭由标签自身控制。
+- 插件清单可用 `short_name`、`icon` 与 `description` 声明标签短显示名、SVG 图标（用于左侧页签、扩展标签与预留输入工具栏槽）和扩展页功能简述（最多 256 字符）。扩展面板顶部固定显示插件头：小字「插件名称 · v版本」、较大字号功能简述和分割线；简述优先取清单 `description`，为空且页面已加载时回退 `SerialPage.description`。插件未激活时不调用 `describe`，分割线下方只显示统一卡片「插件未激活 / 点击图标激活」；用户点击标签图标显式激活后才获得串口授权、调用离线 `describe` 并展示完整页面。支持多插件同时激活，且激活/关闭由标签自身控制。
 
 ## 4. Tab 页输入与功能生成
 
@@ -91,9 +91,13 @@
 扩展页严格遵循“页面描述 → 表单输入 → 离线帧生成 → 确认 → 共享事务执行/离线配置”的链路：
 
 ```text
-describe（离线，不访问串口）
-  └─ SerialPage：quick_actions + requests 字段声明
-       ├─ quick action 点击 ──► 静态 confirm（可选）──► execute（输入 kind=quick, values={}）
+describe（激活后才调用；离线，不访问串口）
+  └─ SerialPage：quick_actions + requests（可含 card / header / row actions / table）+ dialogs
+       ├─ quick action 点击 ──► 静态 confirm（可选）──► execute（kind=quick, values={}）
+       ├─ 请求动作 actions 点击
+       │    ├─ 带 dialog ──► 宿主模态对话框（可含 file/folder 原生选择器）──► execute（id=对话框 ID）
+       │    ├─ 带静态 confirm ──► 模态确认弹窗 ──► execute（带 action）
+       │    └─ 直接执行 ──► execute（带 action；table_updates 原地更新表格行；观察型扩展按 reload 静默原地刷新数据）
        └─ request 字段变化
             ├─ 草稿 revision+1，清理旧预览
             └─ 防抖 180ms ──► preview（离线）
@@ -102,13 +106,14 @@ describe（离线，不访问串口）
                       └─ 提交 ──► 动态 confirm > 模板静态 confirm ──► execute
                            ├─ 默认：共享 FIFO 串口事务（serial.exchange + serial.control）
                            └─ observe:true：离线配置命令（serial.observe）
-                                └─ 返回 SerialExecuteResult / error ──► 结果卡片
+                                └─ 返回 SerialExecuteResult / error ──► 结果卡片 / 失败提示
 ```
 
-- **输入**：请求模板支持 `text`、`number`、`hex`、`bytes`、`select`、`checkbox`、`switch` 七种字段、默认值、选项、数字范围提示和最多 4 条只引用前面字段的 `visible_when` 条件；宿主只把当前可见字段及其当前值（全部字符串）打包为 `SerialExtensionInput`。快捷指令无字段，只有静态 `confirm`，不走 `preview`。
+- **面板结构**：扩展栏采用浏览器式横向标签条，标签顶部为直角，底部分割线绘制在标签后方，当前标签覆盖分割线并与下方内容区连为一体。插件头（插件名称与版本小字、功能简述、分割线）固定在滚动区上方，其下才是当前插件内容；滚动容器由每个插件独立的 GPUI `ScrollHandle` 跟踪，切换标签保留各自滚动位置。
+- **输入**：请求模板支持 `text`、`number`、`hex`、`bytes`、`select`、`checkbox`、`switch` 以及 `file` / `folder` 九种字段（`file`/`folder` 使用系统路径选择器）、默认值、选项、数字范围提示和最多 4 条只引用前面字段的 `visible_when` 条件；宿主只把当前可见字段及其当前值（全部字符串）打包为 `SerialExtensionInput`。请求模板还支持 `card` 卡片分组、卡片标题行动作（`header: true`）、行内/底部平铺动作 `actions`（`row`/`trailing`/`selected`/`icon`/`icon_only`/`primary`/`dialog`/`confirm`/`reload`）、嵌套列表 `table`（单行截断列、行尾图标动作）与页面模态对话框 `dialogs`；点击动作或表格行动作时输入携带 `action`，对话框提交时 `id` 为对话框 ID 且省略 `action`。快捷指令无字段，只有静态 `confirm`，不走 `preview`。扩展页采用紧凑间距与宽度让数值字段可在窄侧栏同行显示；底部 `primary` 动作与主提交按钮采用一致的绿色主按钮样式和 30 逻辑像素高度。
 - **帧生成**：`preview` 是离线零字段命令，不是查询串口；它只校验输入并返回完整线路帧（含 CRC/校验）、摘要和可选动态确认文案。过期响应按草稿 revision 丢弃并重新调度；扩展未激活时预览与提交均不发起。
-- **执行**：`execute` 接收与 `preview` 相同的 `SerialExtensionInput` 并在插件内重新校验；默认进入当前扩展绑定端口的共享 FIFO 队列，执行前检查激活状态、连接代次和队列，执行中可取消。失败、超时保留草稿供修正；参数变化则会清空旧预览并重新生成。
-- **只读观察扩展**：`serial_extensions.observe=true` 时，激活的扩展在串口页当前会话上附加只读观察进程，实时接收 `events` 并回复面板；其 `execute` 是离线配置命令，表单提交成功后触发 `describe` 重载页面，观察进程保持独立并加载新配置。
+- **执行**：`execute` 接收 `SerialExtensionInput`（普通表单提交与 `preview` 结构相同，动作点击额外带 `action`，对话框提交以 `id` 为对话框 ID）并在插件内重新校验；默认进入当前扩展绑定端口的共享 FIFO 队列，执行前检查激活状态、连接代次和队列，执行中可取消。失败、超时保留草稿供修正；参数变化则会清空旧预览并重新生成。结果中的可选 `table_updates` 可在展示前原地更新缓存页面的表格行（`disabled`/`cells`/行动作 `selected`），配合 `reload: false` 可让启用/禁用等操作只更新图标与行状态、不重新调用 `describe`；执行期间保留上一结果卡并在标题行内显示执行/取消状态，避免内容高度瞬时收缩导致滚动偏移被夹紧。
+- **只读观察扩展**：`serial_extensions.observe=true` 时，未激活时扩展面板在插件头分割线下方只显示统一激活提示卡片；激活后在串口页当前会话上附加只读观察进程，实时接收 `events` 并回复面板；其 `execute` 是离线配置命令，表单提交、对话框提交以及 `reload` 为 `true` 的动作成功后触发 `describe` 静默原地刷新页面数据（原地替换页面描述，不显示整页加载态，保留输入草稿与最近回执；滚动容器通过按插件保存的 `ScrollHandle` 保持偏移，刷新后不跳回顶部；`reload: false` 保留当前页面并展示结果），观察进程保持独立并加载新配置；观察面板作为最后一张信息卡片渲染在表单卡片之后。
 - **被动识别与日志解码**：`detection` 仅使用串口页当前已连接的 RX 尾窗与 USB 枚举信息做被动匹配，不启动插件进程、不自动激活；`decode` 只在用户展开日志记录时，向当前可见且已激活的解码扩展发离线解码请求，返回 `applicable: false` 时隐藏，返回字段偏移时在原始 HEX 中高亮。
 - 扩展页生命周期命令（`describe`/`preview`/`execute`/`decode`）都必须先在清单 `commands` 中声明，并满足零输入字段及各角色 `serial`/能力约束；无效或旧版 `serial_extensions` 被跳过且不影响插件自有 Tab 页。
 

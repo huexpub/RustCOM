@@ -4,10 +4,12 @@
 //! asynchronous preview/execute lifecycles and display. Plugins own page
 //! descriptions, protocol framing, validation and execution semantics.
 use super::*;
+use gpui::ScrollHandle;
 use rustcom_plugin_host::{
     ExtensionOutcome, SERIAL_EXTENSION_INPUT_VERSION, SerialExecuteResult, SerialExtensionInput,
     SerialExtensionKind, SerialExtensions, SerialFieldKind, SerialPage, SerialPreviewResult,
-    SerialQuickAction, SerialRequestField, SerialRequestTemplate,
+    SerialQuickAction, SerialRequestAction, SerialRequestField, SerialRequestTable,
+    SerialRequestTemplate, SerialTableRowUpdate,
 };
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,9 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
 fn extension_tab_label(plugin: &Plugin, page: Option<&PageState>) -> String {
     if let Some(tab) = plugin.tab.as_deref() {
         return tab.to_owned();
+    }
+    if let Some(name) = plugin.short_name.as_deref() {
+        return name.to_owned();
     }
     if let Some(PageState::Ready(page)) = page {
         if !page.title.trim().is_empty() {
@@ -33,9 +38,9 @@ const QUICK_WIDTH: f32 = 124.;
 
 fn field_width(kind: SerialFieldKind) -> f32 {
     match kind {
-        SerialFieldKind::Select | SerialFieldKind::Text => 224.,
-        SerialFieldKind::Bytes => 320.,
-        _ => 144.,
+        SerialFieldKind::Select | SerialFieldKind::Text => 204.,
+        SerialFieldKind::Bytes | SerialFieldKind::File | SerialFieldKind::Folder => 300.,
+        _ => 112.,
     }
 }
 
@@ -54,6 +59,110 @@ fn quick_icon(name: Option<&str>) -> String {
     } else {
         "icons/zap.svg".into()
     }
+}
+
+fn request_card_key(request: &SerialRequestTemplate) -> String {
+    request.card.clone().unwrap_or_default()
+}
+
+/// Find a request-level action, nested table action, or per-row action by id.
+fn find_request_action(
+    request: &SerialRequestTemplate,
+    action_id: &str,
+) -> Option<SerialRequestAction> {
+    request
+        .actions
+        .iter()
+        .chain(request.table.iter().flat_map(|table| table.actions.iter()))
+        .chain(
+            request
+                .table
+                .iter()
+                .flat_map(|table| table.rows.iter().flat_map(|row| row.actions.iter())),
+        )
+        .find(|action| action.id == action_id)
+        .cloned()
+}
+
+/// Apply optional execute-result table patches so row-only changes (for
+/// example toggling a rule) update the visible page without re-describing it.
+fn apply_table_updates(page: &mut SerialPage, updates: &[SerialTableRowUpdate]) -> bool {
+    let mut changed = false;
+    for update in updates {
+        for request in &mut page.requests {
+            if request.id != update.request {
+                continue;
+            }
+            let Some(table) = request.table.as_mut() else {
+                continue;
+            };
+            for row in &mut table.rows {
+                if row.id != update.row {
+                    continue;
+                }
+                if let Some(disabled) = update.disabled
+                    && row.disabled != disabled
+                {
+                    row.disabled = disabled;
+                    changed = true;
+                }
+                if !update.cells.is_empty()
+                    && update.cells.len() == row.cells.len()
+                    && row.cells != update.cells
+                {
+                    row.cells = update.cells.clone();
+                    changed = true;
+                }
+                for state in &update.actions {
+                    for action in &mut row.actions {
+                        if action.id == state.id && action.selected != state.selected {
+                            action.selected = state.selected;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Group requests by optional card title in first-declaration order. Pages
+/// without card titles keep the original single-card tabbed layout.
+fn request_groups(page: &SerialPage) -> Vec<(Option<String>, Vec<&SerialRequestTemplate>)> {
+    let mut groups: Vec<(Option<String>, Vec<&SerialRequestTemplate>)> = Vec::new();
+    for request in &page.requests {
+        let title = request.card.clone();
+        if let Some((_, items)) = groups.iter_mut().find(|(existing, _)| *existing == title) {
+            items.push(request);
+        } else {
+            groups.push((title, vec![request]));
+        }
+    }
+    groups
+}
+
+fn selected_request_templates(
+    page: &SerialPage,
+    selected: &BTreeMap<String, String>,
+) -> Vec<SerialRequestTemplate> {
+    page.requests
+        .iter()
+        .filter_map(|request| {
+            let key = request_card_key(request);
+            let chosen = selected
+                .get(&key)
+                .map(String::as_str)
+                .unwrap_or_else(|| {
+                    page.requests
+                        .iter()
+                        .find(|other| request_card_key(other) == key)
+                        .map(|other| other.id.as_str())
+                        .unwrap_or("")
+                });
+            (chosen == request.id).then(|| request.clone())
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -107,16 +216,20 @@ impl RequestDraft {
 }
 
 struct ExecuteRunning {
-    submitted_form: bool,
+    reload_page: bool,
+    dialog: Option<String>,
     token: u64,
     generation: u64,
     label: String,
 }
 
+#[derive(Clone)]
 struct PendingExtension {
     label: String,
     confirm: String,
     input: SerialExtensionInput,
+    reload_page: bool,
+    dialog: Option<String>,
 }
 
 #[derive(Default)]
@@ -131,19 +244,26 @@ struct ObserverState {
 struct PluginExtState {
     observer: ObserverState,
     page: PageState,
-    selected_request: Option<String>,
+    scroll: ScrollHandle,
+    selected_requests: BTreeMap<String, String>,
     drafts: BTreeMap<String, RequestDraft>,
     open_select: Option<(String, String)>,
+    open_dialog: Option<String>,
     execute: Option<ExecuteRunning>,
     outcome: Option<Result<SerialExecuteResult, String>>,
     pending_confirm: Option<PendingExtension>,
     message: Option<String>,
+    /// Observer extensions refresh page data in place after a successful
+    /// reload action without showing the full-page loading card.
+    refresh_requested: bool,
+    refresh_token: Option<u64>,
 }
 
 impl PluginExtState {
     fn owns_job(&self) -> bool {
         matches!(self.page, PageState::Loading { .. })
             || self.execute.is_some()
+            || self.refresh_token.is_some()
             || self
                 .drafts
                 .values()
@@ -182,27 +302,124 @@ impl Extensions {
     fn initialize_page(&mut self, plugin: &str, page: SerialPage, has_preview: bool) {
         let now = Instant::now();
         let state = self.state_mut(plugin);
-        state.selected_request = state.selected_request.take()
-            .filter(|id| page.requests.iter().any(|request| &request.id == id))
-            .or_else(|| page.requests.first().map(|request| request.id.clone()));
+        let mut selected_requests = BTreeMap::new();
+        for request in &page.requests {
+            let key = request_card_key(request);
+            if selected_requests.contains_key(&key) {
+                continue;
+            }
+            let chosen = state
+                .selected_requests
+                .get(&key)
+                .filter(|id| {
+                    page.requests.iter().any(|other| {
+                        request_card_key(other) == key && &other.id == *id
+                    })
+                })
+                .cloned()
+                .unwrap_or_else(|| request.id.clone());
+            selected_requests.insert(key, chosen);
+        }
+        state.selected_requests = selected_requests;
+        state.open_dialog = state
+            .open_dialog
+            .take()
+            .filter(|id| page.dialogs.iter().any(|dialog| &dialog.id == id));
         state.drafts = page
             .requests
             .iter()
+            .chain(page.dialogs.iter())
             .map(|request| (request.id.clone(), RequestDraft::new(request)))
             .collect();
-        if has_preview
-            && let Some(request) = page.requests.iter().find(|request| {
-                request.preview && state.selected_request.as_ref() == Some(&request.id)
-            })
-            && let Some(draft) = state.drafts.get_mut(&request.id)
-        {
-            draft.schedule_preview(now, false);
+        if has_preview {
+            let selected = selected_request_templates(&page, &state.selected_requests);
+            for request in selected {
+                if request.preview
+                    && let Some(draft) = state.drafts.get_mut(&request.id)
+                {
+                    draft.schedule_preview(now, false);
+                }
+            }
         }
         state.open_select = None;
         state.execute = None;
         // Preserve the successful offline result while loading fresh rule defaults.
         state.pending_confirm = None;
         state.message = None;
+        state.refresh_requested = false;
+        state.refresh_token = None;
+        state.page = PageState::Ready(page);
+    }
+
+    /// Replace page data after a successful observer action while keeping the
+    /// existing page on screen, preserving input drafts, scroll position and
+    /// the latest outcome card instead of flashing a full-page loading state.
+    fn apply_quiet_page(&mut self, plugin: &str, page: SerialPage, has_preview: bool) {
+        let now = Instant::now();
+        let Some(state) = self.states.get_mut(plugin) else {
+            return;
+        };
+        let mut old_drafts = std::mem::take(&mut state.drafts);
+        let mut drafts = BTreeMap::new();
+        for request in page.requests.iter().chain(page.dialogs.iter()) {
+            let mut draft = old_drafts
+                .remove(&request.id)
+                .unwrap_or_else(|| RequestDraft::new(request));
+            let allowed: BTreeSet<&str> = request
+                .fields
+                .iter()
+                .map(|field| field.id.as_str())
+                .collect();
+            for field in &request.fields {
+                draft
+                    .values
+                    .entry(field.id.clone())
+                    .or_insert_with(|| field.default_value());
+            }
+            draft.values.retain(|key, _| allowed.contains(key.as_str()));
+            draft.inputs.retain(|key, _| allowed.contains(key.as_str()));
+            drafts.insert(request.id.clone(), draft);
+        }
+        state.drafts = drafts;
+        let mut selected_requests = BTreeMap::new();
+        for request in &page.requests {
+            let key = request_card_key(request);
+            if selected_requests.contains_key(&key) {
+                continue;
+            }
+            let chosen = state
+                .selected_requests
+                .get(&key)
+                .filter(|id| {
+                    page.requests.iter().any(|other| {
+                        request_card_key(other) == key && &other.id == *id
+                    })
+                })
+                .cloned()
+                .unwrap_or_else(|| request.id.clone());
+            selected_requests.insert(key, chosen);
+        }
+        state.selected_requests = selected_requests;
+        state.open_select = None;
+        state.open_dialog = state
+            .open_dialog
+            .take()
+            .filter(|id| page.dialogs.iter().any(|dialog| &dialog.id == id));
+        state.refresh_requested = false;
+        state.refresh_token = None;
+        if has_preview {
+            let selected = selected_request_templates(&page, &state.selected_requests);
+            for request in selected {
+                if request.preview
+                    && let Some(draft) = state.drafts.get_mut(&request.id)
+                    && draft.preview_result.is_none()
+                    && draft.preview_inflight.is_none()
+                    && draft.preview_due.is_none()
+                {
+                    draft.schedule_preview(now, false);
+                }
+            }
+        }
         state.page = PageState::Ready(page);
     }
 }
@@ -283,18 +500,20 @@ impl Desktop {
         }
         let now = Instant::now();
         if let Some(state) = self.plugins.extensions.states.get_mut(plugin) {
+            state.open_dialog = None;
             state.execute = None;
             state.pending_confirm = None;
             state.outcome = None;
             state.message = None;
-            let selected = state.selected_request.clone();
+            state.refresh_requested = false;
+            state.refresh_token = None;
+            let selected: BTreeSet<String> = state.selected_requests.values().cloned().collect();
             let page_ready = matches!(state.page, PageState::Ready(_));
             for (request_id, draft) in &mut state.drafts {
                 draft.preview_inflight = None;
                 draft.preview_result = None;
                 draft.preview_error = None;
-                draft.preview_due = (page_ready && selected.as_deref() == Some(request_id.as_str()))
-                    .then_some(now);
+                draft.preview_due = (page_ready && selected.contains(request_id)).then_some(now);
             }
         }
         self.plugins.decodes.remove_plugin(plugin);
@@ -385,14 +604,6 @@ impl Desktop {
         active
     }
 
-    /// The tab close glyph deactivates an active extension without hiding the
-    /// tab itself (inactive tabs must stay visible as activation prompts).
-    fn close_extension_tab(&mut self, id: &str) {
-        if self.plugins.extensions.is_active(id) {
-            self.toggle_extension(id);
-        }
-    }
-
     pub(super) fn select_extension_tab(&mut self, id: &str) {
         if self.extension_available(id) {
             self.plugins.extensions.selected = Some(id.to_owned());
@@ -411,17 +622,20 @@ impl Desktop {
         }) else {
             return;
         };
-        if !page.requests.iter().any(|request| request.id == request_id) {
+        let Some(request) = page
+            .requests
+            .iter()
+            .find(|request| request.id == request_id)
+            .cloned()
+        else {
             return;
-        }
-        state.selected_request = Some(request_id.to_owned());
+        };
+        state
+            .selected_requests
+            .insert(request_card_key(&request), request_id.to_owned());
         state.open_select = None;
         if has_preview
-            && page
-                .requests
-                .iter()
-                .find(|request| request.id == request_id)
-                .is_some_and(|request| request.preview)
+            && request.preview
             && let Some(draft) = state.drafts.get_mut(request_id)
             && draft.preview_result.is_none()
             && draft.preview_inflight.is_none()
@@ -434,6 +648,8 @@ impl Desktop {
         if let Some(state) = self.plugins.extensions.states.get_mut(plugin) {
             state.page = PageState::Unloaded;
             state.message = None;
+            state.refresh_requested = false;
+            state.refresh_token = None;
         }
         self.drive_extensions();
     }
@@ -449,6 +665,13 @@ impl Desktop {
         let Some(state) = self.plugins.extensions.states.get_mut(plugin) else {
             return false;
         };
+        let dialog_open = state.open_dialog.as_deref() == Some(request_id);
+        if dialog_open {
+            if matches!(state.outcome.as_ref(), Some(Err(_))) {
+                state.outcome = None;
+            }
+            state.message = None;
+        }
         let Some(draft) = state.drafts.get_mut(request_id) else {
             return false;
         };
@@ -459,7 +682,9 @@ impl Desktop {
         draft.revision = draft.revision.wrapping_add(1).max(1);
         draft.preview_result = None;
         draft.preview_error = None;
-        draft.schedule_preview(now, true);
+        if !dialog_open {
+            draft.schedule_preview(now, true);
+        }
         true
     }
 
@@ -494,6 +719,14 @@ impl Desktop {
     }
 
     fn request_input(request: &SerialRequestTemplate, draft: &RequestDraft) -> SerialExtensionInput {
+        Self::request_input_with_action(request, draft, None)
+    }
+
+    fn request_input_with_action(
+        request: &SerialRequestTemplate,
+        draft: &RequestDraft,
+        action: Option<String>,
+    ) -> SerialExtensionInput {
         let values = request
             .visible_fields(&draft.values)
             .map(|field| {
@@ -511,6 +744,7 @@ impl Desktop {
             version: SERIAL_EXTENSION_INPUT_VERSION,
             kind: SerialExtensionKind::Request,
             id: request.id.clone(),
+            action,
             values,
         }
     }
@@ -520,6 +754,7 @@ impl Desktop {
             version: SERIAL_EXTENSION_INPUT_VERSION,
             kind: SerialExtensionKind::Quick,
             id: action.id.clone(),
+            action: None,
             values: BTreeMap::new(),
         }
     }
@@ -546,23 +781,142 @@ impl Desktop {
                     label: action.label,
                     confirm,
                     input,
+                    reload_page: false,
+                    dialog: None,
                 });
             }
         } else {
-            self.start_extension_execute(plugin, input, action.label);
+            self.start_extension_execute(plugin, input, action.label, false, None);
         }
     }
 
-    fn request_extension_submit(&mut self, plugin: &str) {
-        let Some((page, request_id)) = self
+    fn request_extension_action(&mut self, plugin: &str, request_id: &str, action_id: &str) {
+        let Some((page, request_id, action)) = self
             .plugins
             .extensions
             .states
             .get(plugin)
             .and_then(|state| match &state.page {
                 PageState::Ready(page) => {
-                    Some((page.clone(), state.selected_request.clone()?))
+                    let request_id = request_id.to_owned();
+                    let action = page
+                        .requests
+                        .iter()
+                        .find(|request| request.id == request_id)
+                        .and_then(|request| find_request_action(request, action_id));
+                    Some((page.clone(), request_id, action?))
                 }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        if let Some(dialog_id) = action.dialog.clone() {
+            let Some(dialog) = page
+                .dialogs
+                .iter()
+                .find(|dialog| dialog.id == dialog_id)
+                .cloned()
+            else {
+                return;
+            };
+            if let Some(state) = self.plugins.extensions.states.get_mut(plugin) {
+                if matches!(state.outcome.as_ref(), Some(Err(_))) {
+                    state.outcome = None;
+                }
+                state.pending_confirm = None;
+                state.message = None;
+                state.open_select = None;
+                state.drafts.insert(dialog.id.clone(), RequestDraft::new(&dialog));
+                state.open_dialog = Some(dialog.id);
+            }
+            return;
+        }
+        let Some(request) = page
+            .requests
+            .iter()
+            .find(|request| request.id == request_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(input) = self
+            .plugins
+            .extensions
+            .states
+            .get(plugin)
+            .and_then(|state| state.drafts.get(&request.id))
+            .map(|draft| {
+                Self::request_input_with_action(&request, draft, Some(action.id.clone()))
+            })
+        else {
+            return;
+        };
+        if let Some(confirm_text) = action.confirm.clone() {
+            if let Some(state) = self.plugins.extensions.states.get_mut(plugin) {
+                state.message = None;
+                state.pending_confirm = Some(PendingExtension {
+                    label: action.label,
+                    confirm: confirm_text,
+                    input,
+                    reload_page: action.reload,
+                    dialog: None,
+                });
+            }
+        } else {
+            self.start_extension_execute(plugin, input, action.label, action.reload, None);
+        }
+    }
+
+    fn request_extension_dialog_submit(&mut self, plugin: &str, dialog_id: &str) {
+        let Some((dialog, input)) = self
+            .plugins
+            .extensions
+            .states
+            .get(plugin)
+            .and_then(|state| match &state.page {
+                PageState::Ready(page) => {
+                    let dialog = page
+                        .dialogs
+                        .iter()
+                        .find(|dialog| dialog.id == dialog_id)
+                        .cloned()?;
+                    let draft = state.drafts.get(dialog_id)?;
+                    Some((dialog.clone(), Self::request_input(&dialog, draft)))
+                }
+                _ => None,
+            })
+        else {
+            return;
+        };
+        self.start_extension_execute(
+            plugin,
+            input,
+            dialog.label,
+            true,
+            Some(dialog.id),
+        );
+    }
+
+    fn cancel_extension_dialog(&mut self, plugin: &str) {
+        if let Some(state) = self.plugins.extensions.states.get_mut(plugin) {
+            state.open_dialog = None;
+            if matches!(state.outcome, Some(Err(_))) {
+                state.outcome = None;
+            }
+            state.message = None;
+            state.pending_confirm = None;
+        }
+    }
+
+    fn request_extension_submit(&mut self, plugin: &str, request_id: &str) {
+        let Some((page, request_id)) = self
+            .plugins
+            .extensions
+            .states
+            .get(plugin)
+            .and_then(|state| match &state.page {
+                PageState::Ready(page) => Some((page.clone(), request_id.to_owned())),
                 _ => None,
             })
         else {
@@ -642,10 +996,12 @@ impl Desktop {
                     label: request.label,
                     confirm: confirm_text,
                     input,
+                    reload_page: true,
+                    dialog: None,
                 });
             }
         } else {
-            self.start_extension_execute(plugin, input, request.label);
+            self.start_extension_execute(plugin, input, request.label, true, None);
         }
     }
 
@@ -654,6 +1010,8 @@ impl Desktop {
         plugin: &str,
         input: SerialExtensionInput,
         label: String,
+        reload_page: bool,
+        dialog: Option<String>,
     ) {
         if !self.plugins.extensions.is_active(plugin) {
             return;
@@ -671,6 +1029,8 @@ impl Desktop {
             state.pending_confirm = None;
             state.open_select = None;
             state.message = None;
+            // Keep the previous outcome card in place while the new action runs
+            // so content height never shrinks transiently and clamps the scroll.
         }
         let Some(generation) = self.extension_generation(plugin) else {
             if let Some(state) = self.plugins.extensions.states.get_mut(plugin) {
@@ -707,12 +1067,12 @@ impl Desktop {
             match result {
                 Ok(()) => {
                     state.execute = Some(ExecuteRunning {
-                        submitted_form: matches!(input.kind, SerialExtensionKind::Request),
+                        reload_page,
+                        dialog,
                         token,
                         generation,
                         label,
                     });
-                    state.outcome = None;
                 }
                 Err(error) => state.message = Some(error),
             }
@@ -729,7 +1089,7 @@ impl Desktop {
         else {
             return;
         };
-        self.start_extension_execute(plugin, pending.input, pending.label);
+        self.start_extension_execute(plugin, pending.input, pending.label, pending.reload_page, pending.dialog);
     }
 
     fn cancel_extension_pending(&mut self, plugin: &str) {
@@ -745,7 +1105,7 @@ impl Desktop {
             if let Some(host) = self.plugins.host.as_mut() {
                 host.cancel_plugin(plugin);
             }
-            state.message = Some("已取消串口操作".into());
+            state.message = Some("已取消操作".into());
         }
     }
 
@@ -759,6 +1119,29 @@ impl Desktop {
                     result,
                 } => {
                     let has_preview = self.extension_preview_available(&plugin);
+                    let quiet = self
+                        .plugins
+                        .extensions
+                        .states
+                        .get(&plugin)
+                        .is_some_and(|state| state.refresh_token == Some(token));
+                    if quiet {
+                        match result {
+                            Ok(page) => {
+                                self.plugins
+                                    .extensions
+                                    .apply_quiet_page(&plugin, page, has_preview);
+                            }
+                            Err(error) => {
+                                if let Some(state) = self.plugins.extensions.states.get_mut(&plugin) {
+                                    state.refresh_token = None;
+                                    state.message = Some(format!("刷新扩展页面失败：{error}"));
+                                }
+                            }
+                        }
+                        changed = true;
+                        continue;
+                    }
                     let Some(state) = self.plugins.extensions.states.get_mut(&plugin) else {
                         continue;
                     };
@@ -826,7 +1209,8 @@ impl Desktop {
                     result,
                 } => {
                     let active = self.plugins.extensions.is_active(&plugin);
-                    let refresh = result.is_ok() && self.observer_extension(&plugin);
+                    let succeeded = result.is_ok();
+                    let refresh = succeeded && self.observer_extension(&plugin);
                     let generation_matches = self.extension_generation(&plugin) == Some(generation);
                     let Some(state) = self.plugins.extensions.states.get_mut(&plugin) else {
                         continue;
@@ -836,11 +1220,23 @@ impl Desktop {
                         .as_ref()
                         .is_some_and(|running| running.token == token && running.generation == generation);
                     if matches && active && generation_matches {
-                        // Quick actions such as voice tests must not discard unsaved edits.
-                        if refresh && state.execute.as_ref().is_some_and(|job| job.submitted_form) {
-                            state.page = PageState::Unloaded;
+                        let running = state.execute.take().unwrap();
+                        if succeeded && running.dialog.is_some() {
+                            state.open_dialog = None;
                         }
-                        state.execute = None;
+                        if let Ok(result_value) = &result
+                            && !result_value.table_updates.is_empty()
+                            && let PageState::Ready(page) = &mut state.page
+                        {
+                            apply_table_updates(page, &result_value.table_updates);
+                        }
+                        if refresh && running.reload_page {
+                            if matches!(state.page, PageState::Ready(_)) {
+                                state.refresh_requested = true;
+                            } else {
+                                state.page = PageState::Unloaded;
+                            }
+                        }
                         state.outcome = Some(result);
                         changed = true;
                     }
@@ -922,7 +1318,12 @@ impl Desktop {
             return changed;
         };
         for (plugin_id, has_describe, has_preview, active) in visible_info {
-            if active && !host.serial_granted(&plugin_id) {
+            if !active {
+                // Inactive tabs show a unified activation card and do not spawn
+                // an offline describe process until the user activates them.
+                continue;
+            }
+            if !host.serial_granted(&plugin_id) {
                 match host.set_serial_grant(&plugin_id, true) {
                     Ok(()) => changed = true,
                     Err(error) => {
@@ -937,9 +1338,42 @@ impl Desktop {
             if !has_describe || host.running_for(&plugin_id) {
                 continue;
             }
-            let state = extensions.state_mut(&plugin_id);
-            match &state.page {
-                PageState::Unloaded => {
+            let quiet_refresh = extensions.states.get(&plugin_id).is_some_and(|state| {
+                state.refresh_requested && matches!(state.page, PageState::Ready(_))
+            });
+            if quiet_refresh {
+                let token = extensions.next_token;
+                extensions.next_token = extensions.next_token.wrapping_add(1).max(1);
+                match host.invoke_extension_describe(&plugin_id, token) {
+                    Ok(()) => {
+                        if let Some(state) = extensions.states.get_mut(&plugin_id) {
+                            state.refresh_requested = false;
+                            state.refresh_token = Some(token);
+                        }
+                        changed = true;
+                    }
+                    Err(error) if error.contains("请等待") => {}
+                    Err(error) => {
+                        if let Some(state) = extensions.states.get_mut(&plugin_id) {
+                            state.refresh_requested = false;
+                            state.message = Some(format!("刷新扩展页面失败：{error}"));
+                        }
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+            let page_view = extensions.states.get(&plugin_id).map(|state| match &state.page {
+                PageState::Unloaded => (0u8, Vec::new()),
+                PageState::Loading { .. } => (1u8, Vec::new()),
+                PageState::Failed { .. } => (3u8, Vec::new()),
+                PageState::Ready(page) => (
+                    2u8,
+                    selected_request_templates(page, &state.selected_requests),
+                ),
+            });
+            match page_view {
+                Some((0, _)) => {
                     let token = extensions.next_token;
                     extensions.next_token = extensions.next_token.wrapping_add(1).max(1);
                     match host.invoke_extension_describe(&plugin_id, token) {
@@ -954,71 +1388,90 @@ impl Desktop {
                         }
                     }
                 }
-                PageState::Ready(page) => {
-                    if !active {
+                Some((2, selected)) => {
+                    if !active || !has_preview {
                         continue;
                     }
-                    let Some(request_id) = state.selected_request.clone() else {
-                        continue;
-                    };
-                    let Some(request) = page
-                        .requests
-                        .iter()
-                        .find(|request| request.id == request_id)
-                        .cloned()
-                    else {
-                        continue;
-                    };
-                    if !has_preview || !request.preview || state.execute.is_some() {
+                    if extensions
+                        .state(&plugin_id)
+                        .is_some_and(|state| state.execute.is_some())
+                    {
                         continue;
                     }
-                    let Some(draft) = state.drafts.get_mut(&request_id) else {
-                        continue;
-                    };
-                    let Some(due) = draft.preview_due else {
-                        continue;
-                    };
-                    if now < due || draft.preview_inflight.is_some() {
-                        continue;
-                    }
-                    let input = Self::request_input(&request, draft);
-                    let revision = draft.revision;
-                    let Ok(encoded) = serde_json::to_string(&input) else {
-                        draft.preview_due = None;
-                        draft.preview_error = Some("无法构造帧预览请求".into());
-                        changed = true;
-                        continue;
-                    };
-                    let token = extensions.next_token;
-                    extensions.next_token = extensions.next_token.wrapping_add(1).max(1);
-                    match host.invoke_extension_preview(&plugin_id, token, &encoded) {
-                        Ok(()) => {
-                            if let Some(draft) =
-                                extensions.state_mut(&plugin_id).drafts.get_mut(&request_id)
-                            {
-                                draft.preview_due = None;
-                                draft.preview_inflight = Some(PreviewInflight { token, revision });
-                                draft.preview_result = None;
-                                draft.preview_error = None;
-                                changed = true;
-                            }
+                    for request in selected {
+                        if !request.preview || host.running_for(&plugin_id) {
+                            break;
                         }
-                        Err(error) if error.contains("请等待") => {}
-                        Err(error) => {
-                            if let Some(draft) =
-                                extensions.state_mut(&plugin_id).drafts.get_mut(&request_id)
-                            {
-                                draft.preview_due = None;
-                                draft.preview_inflight = None;
-                                draft.preview_error = Some(error);
-                                changed = true;
+                        let request_id = request.id.clone();
+                        let prepared = {
+                            let Some(draft) = extensions
+                                .state_mut(&plugin_id)
+                                .drafts
+                                .get_mut(&request_id)
+                            else {
+                                continue;
+                            };
+                            let Some(due) = draft.preview_due else {
+                                continue;
+                            };
+                            if now < due || draft.preview_inflight.is_some() {
+                                continue;
+                            }
+                            let input = Self::request_input(&request, draft);
+                            let revision = draft.revision;
+                            match serde_json::to_string(&input) {
+                                Ok(encoded) => Some((encoded, revision)),
+                                Err(_) => {
+                                    draft.preview_due = None;
+                                    draft.preview_error = Some("无法构造帧预览请求".into());
+                                    None
+                                }
+                            }
+                        };
+                        let Some((encoded, revision)) = prepared else {
+                            changed = true;
+                            break;
+                        };
+                        let token = extensions.next_token;
+                        extensions.next_token = extensions.next_token.wrapping_add(1).max(1);
+                        match host.invoke_extension_preview(&plugin_id, token, &encoded) {
+                            Ok(()) => {
+                                if let Some(draft) = extensions
+                                    .state_mut(&plugin_id)
+                                    .drafts
+                                    .get_mut(&request_id)
+                                {
+                                    draft.preview_due = None;
+                                    draft.preview_inflight =
+                                        Some(PreviewInflight { token, revision });
+                                    draft.preview_result = None;
+                                    draft.preview_error = None;
+                                    changed = true;
+                                }
+                                break;
+                            }
+                            Err(error) if error.contains("请等待") => break,
+                            Err(error) => {
+                                if let Some(draft) = extensions
+                                    .state_mut(&plugin_id)
+                                    .drafts
+                                    .get_mut(&request_id)
+                                {
+                                    draft.preview_due = None;
+                                    draft.preview_inflight = None;
+                                    draft.preview_error = Some(error);
+                                    changed = true;
+                                }
+                                break;
                             }
                         }
                     }
                 }
-                PageState::Loading { .. } | PageState::Failed { .. } => {}
+                _ => {}
             }
         }
+        // Visible extension page states are driven only after explicit activation.
+        // The page loads on demand so inactive tabs never show a pending request card.
         changed
     }
 
@@ -1106,20 +1559,20 @@ impl Desktop {
     fn extension_tab_icon(
         &self,
         cx: &Context<Self>,
-        plugin_id: &str,
+        plugin: &Plugin,
         active: bool,
         enabled: bool,
     ) -> Stateful<Div> {
-        let id = plugin_id.to_owned();
+        let id = plugin.id.clone();
         let base = row()
-            .id(SharedString::from(format!("extension-icon-{}", plugin_id)))
+            .id(SharedString::from(format!("extension-icon-{}", plugin.id)))
             .size(px(24.))
             .flex_shrink_0()
             .rounded_md()
             .justify_center()
             .child(
                 svg()
-                    .path("icons/plug-zap.svg")
+                    .path(plugin_icon_path(plugin.icon.as_deref()))
                     .size(px(17.))
                     .text_color(rgb(if active { GREEN } else { DIM })),
             );
@@ -1149,15 +1602,25 @@ impl Desktop {
             .or_else(|| available.first().map(|(plugin, _)| plugin.id.as_str()));
         let mut strip = div()
             .id("extension-tabs")
+            .relative()
             .flex()
             .items_end()
             .min_w_0()
             .w_full()
             .overflow_x_scroll()
             .pt_1()
-            .pl_1()
-            .border_b_1()
-            .border_color(rgb(LINE));
+            .pl_1();
+        // Keep the divider behind the tabs so the selected tab covers it and
+        // visually fuses with the content area like a browser tab strip.
+        strip = strip.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(1.))
+                .bg(rgb(LINE)),
+        );
         for (index, (plugin, _)) in available.iter().enumerate() {
             let active = self.plugins.extensions.is_active(&plugin.id);
             let is_selected = selected == Some(plugin.id.as_str());
@@ -1174,7 +1637,7 @@ impl Desktop {
                         .bg(rgb(LINE)),
                 );
             }
-            let icon = self.extension_tab_icon(cx, &plugin.id, active, !self.plugins.busy);
+            let icon = self.extension_tab_icon(cx, plugin, active, !self.plugins.busy);
             let tab_id = plugin.id.clone();
             let label = extension_tab_label(
                 plugin,
@@ -1184,26 +1647,6 @@ impl Desktop {
                     .get(&plugin.id)
                     .map(|state| &state.page),
             );
-            let close_id = plugin.id.clone();
-            let can_close = active && !self.plugins.busy;
-            let mut close = row()
-                .id(SharedString::from(format!("extension-close-{}", plugin.id)))
-                .size(px(18.))
-                .flex_shrink_0()
-                .rounded_sm()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(rgb(if can_close { 0xff938b } else { 0x667382 }))
-                .child("×");
-            if can_close {
-                close = close
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(LINE)).text_color(rgb(0xef4444)))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.close_extension_tab(&close_id);
-                        cx.notify();
-                    }));
-            }
             let tab_bg = if active && is_selected {
                 0x34472e
             } else if active {
@@ -1220,8 +1663,7 @@ impl Desktop {
                 .items_center()
                 .gap_0p5()
                 .pl(px(3.))
-                .pr(px(3.))
-                .rounded_t_md();
+                .pr(px(8.));
             if active && is_selected {
                 tab = tab.bg(rgb(tab_bg));
             } else if active {
@@ -1263,8 +1705,7 @@ impl Desktop {
                                     .whitespace_nowrap()
                                     .child(label),
                             ),
-                    )
-                    .child(close),
+                    ),
             );
         }
         div().flex().min_w_0().w_full().child(strip)
@@ -1323,10 +1764,10 @@ impl Desktop {
                 .w(px(QUICK_WIDTH))
                 .flex_auto()
                 .min_w_0()
-                .min_h(px(32.))
-                .px_2()
-                .py_1()
-                .gap(px(6.))
+                .min_h(px(28.))
+                .px(px(6.))
+                .py(px(3.))
+                .gap(px(4.))
                 .justify_center()
                 .rounded_md()
                 .border_1()
@@ -1336,7 +1777,7 @@ impl Desktop {
                 .child(
                     svg()
                         .path(quick_icon(action.icon.as_deref()))
-                        .size(px(15.))
+                        .size(px(13.))
                         .flex_shrink_0()
                         .text_color(rgb(if can_run { BLUE } else { DIM })),
                 )
@@ -1360,7 +1801,7 @@ impl Desktop {
         }
         col()
             .gap_2()
-            .p_3()
+            .p_2()
             .rounded_md()
             .bg(rgb(BG))
             .border_1()
@@ -1413,13 +1854,13 @@ impl Desktop {
                         div()
                             .w_full()
                             .min_w_0()
-                            .child(Input::new(&entity).disabled(!enabled)),
+                            .child(Input::new(&entity).h(px(26.)).disabled(!enabled)),
                     )
                 } else {
                     card.child(
                         div()
                             .w_full()
-                            .h(px(28.))
+                            .h(px(26.))
                             .px_2()
                             .rounded_md()
                             .bg(rgb(BG))
@@ -1464,10 +1905,10 @@ impl Desktop {
                         plugin_id, request_id, field.id
                     )))
                     .w_full()
-                    .min_h(px(32.))
-                    .py_1()
-                    .px_2()
-                    .text_size(px(13.))
+                    .min_h(px(26.))
+                    .py(px(2.))
+                    .px(px(6.))
+                    .text_size(px(12.))
                     .rounded_md()
                     .bg(rgb(BG))
                     .border_1()
@@ -1534,8 +1975,8 @@ impl Desktop {
                             )
                             .w_full()
                             .h_auto()
-                            .min_h(px(28.))
-                            .py_1()
+                            .min_h(px(24.))
+                            .py(px(2.))
                             .whitespace_normal()
                             .justify_start(),
                         );
@@ -1614,23 +2055,183 @@ impl Desktop {
                 }
                 card = card.child(toggle);
             }
+            SerialFieldKind::File | SerialFieldKind::Folder => {
+                let is_file = field.kind == SerialFieldKind::File;
+                let plugin_key = plugin_id.to_owned();
+                let request_key = request_id.to_owned();
+                let field_key = field.id.clone();
+                let field_label = field.label.clone();
+                let display = if value.trim().is_empty() {
+                    muted(if placeholder.trim().is_empty() {
+                        if is_file {
+                            "未选择文件".to_string()
+                        } else {
+                            "未选择文件夹".to_string()
+                        }
+                    } else {
+                        placeholder.clone()
+                    })
+                    .truncate()
+                } else {
+                    div()
+                        .font_family("Consolas")
+                        .text_color(rgb(TEXT))
+                        .truncate()
+                        .child(value.clone())
+                };
+                let mut pick = row()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .when(!enabled, |d| d.opacity(0.6))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgb(BG))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(display),
+                    );
+                if enabled {
+                    pick = pick.child(
+                        Self::segment(
+                            cx,
+                            SharedString::from(format!(
+                                "extension-pick-{}-{}-{}",
+                                plugin_id, request_id, field.id
+                            )),
+                            if is_file { "选择文件" } else { "选择文件夹" },
+                            false,
+                            true,
+                            move |_s, _, cx| {
+                                let picker = cx.prompt_for_paths(PathPromptOptions {
+                                    files: is_file,
+                                    directories: !is_file,
+                                    multiple: false,
+                                    prompt: Some(SharedString::from(format!(
+                                        "选择{}",
+                                        field_label
+                                    ))),
+                                });
+                                let plugin_id = plugin_key.clone();
+                                let request_id = request_key.clone();
+                                let field_id = field_key.clone();
+                                cx.spawn(async move |weak, cx| {
+                                    let selection = picker.await;
+                                    let _ = weak.update(cx, |s, cx| match selection {
+                                        Ok(Ok(Some(mut paths))) => {
+                                            if let Some(path) = paths.pop() {
+                                                s.extension_value_changed(
+                                                    &plugin_id,
+                                                    &request_id,
+                                                    &field_id,
+                                                    path.display().to_string(),
+                                                );
+                                                cx.notify();
+                                            }
+                                        }
+                                        Ok(Ok(None)) => {}
+                                        Ok(Err(error)) => {
+                                            s.plugins.extensions.message =
+                                                Some(error.to_string());
+                                            cx.notify();
+                                        }
+                                        Err(_) => {
+                                            s.plugins.extensions.message =
+                                                Some("无法打开路径选择器".into());
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            },
+                        )
+                        .h(px(24.))
+                        .px(px(6.))
+                        .text_size(px(11.)),
+                    );
+                }
+                card = card.child(muted(label)).child(pick);
+            }
         }
         card
     }
 
-    fn extension_result_card(&self, result: &SerialExecuteResult) -> Div {
+    fn extension_outcome_status(
+        &self,
+        cx: &Context<Self>,
+        plugin_id: &str,
+        executing: Option<&str>,
+        show_done: bool,
+    ) -> Div {
+        if let Some(label) = executing {
+            let cancel_id = plugin_id.to_owned();
+            return row()
+                .h(px(20.))
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .max_w(px(150.))
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(rgb(DIM))
+                        .child(format!("正在执行… {label}")),
+                )
+                .child(
+                    Self::segment(
+                        cx,
+                        SharedString::from(format!("extension-outcome-cancel-{plugin_id}")),
+                        "取消",
+                        false,
+                        true,
+                        move |s, _, _| s.cancel_extension_run(&cancel_id),
+                    )
+                    .h(px(20.))
+                    .px_2()
+                    .text_size(px(11.)),
+                );
+        }
+        let mut row = row().h(px(20.)).items_center();
+        if show_done {
+            row = row.child(
+                div()
+                    .text_color(rgb(GREEN))
+                    .text_size(px(12.))
+                    .child("完成"),
+            );
+        }
+        row
+    }
+
+    fn extension_result_card(
+        &self,
+        cx: &Context<Self>,
+        plugin_id: &str,
+        result: &SerialExecuteResult,
+        executing: Option<&str>,
+    ) -> Div {
         let mut card = col()
-            .gap_2()
-            .p_3()
+            .gap_1()
+            .p_2()
             .rounded_md()
             .bg(rgb(BG))
             .border_1()
             .border_color(rgb(LINE))
             .child(
                 row()
+                    .h(px(22.))
+                    .items_center()
                     .gap_2()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if result.title.is_empty() {
                                 "最近响应".to_string()
@@ -1639,7 +2240,7 @@ impl Desktop {
                             }),
                     )
                     .child(div().flex_1())
-                    .child(div().text_color(rgb(GREEN)).text_size(px(12.)).child("完成")),
+                    .child(self.extension_outcome_status(cx, plugin_id, executing, true)),
             );
         if !result.summary.trim().is_empty() {
             card = card.child(muted(result.summary.clone()).whitespace_normal());
@@ -1690,62 +2291,454 @@ impl Desktop {
         card
     }
 
-    fn extension_confirm_card(
+    fn extension_confirm_overlay(
         &self,
+        plugin: &Plugin,
         cx: &Context<Self>,
-        plugin_id: &str,
-        pending: &PendingExtension,
-    ) -> Div {
-        let plugin_key = plugin_id.to_owned();
-        let cancel_key = plugin_id.to_owned();
-        col()
+    ) -> Option<Div> {
+        let plugin_id = plugin.id.clone();
+        let pending = self
+            .plugins
+            .extensions
+            .states
+            .get(&plugin_id)?
+            .pending_confirm
+            .as_ref()?
+            .clone();
+        let plugin_key = plugin_id.clone();
+        let cancel_key = plugin_id.clone();
+        let mut card = col()
             .gap_2()
+            .w_full()
+            .max_w(px(360.))
             .p_3()
-            .rounded_md()
-            .bg(rgb(0x26231d))
+            .rounded_lg()
+            .bg(rgb(PANEL))
             .border_1()
-            .border_color(rgb(0x805b32))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf1c27d))
-                    .child(format!("确认执行 · {}", pending.label)),
-            )
-            .child(div().text_color(rgb(TEXT)).whitespace_normal().child(pending.confirm.clone()))
-            .when(!pending.input.values.is_empty(), |d| {
-                let values = pending
-                    .input
-                    .values
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect::<Vec<_>>()
-                    .join("  ");
-                d.child(
-                    muted(values)
-                        .font_family("Consolas")
-                        .whitespace_normal(),
-                )
-            })
+            .border_color(rgb(LINE))
+            .shadow_lg()
             .child(
                 row()
+                    .items_center()
                     .gap_2()
-                    .child(Self::segment(
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf1c27d))
+                            .child(format!("确认执行 · {}", pending.label)),
+                    )
+                    .child(div().flex_1()),
+            )
+            .child(
+                div()
+                    .text_color(rgb(TEXT))
+                    .whitespace_normal()
+                    .child(pending.confirm.clone()),
+            );
+        if !pending.input.values.is_empty() {
+            let values = pending
+                .input
+                .values
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join("  ");
+            card = card.child(
+                muted(values)
+                    .font_family("Consolas")
+                    .whitespace_normal(),
+            );
+        }
+        card = card.child(
+            row()
+                .w_full()
+                .justify_end()
+                .items_center()
+                .gap_2()
+                .child(
+                    Self::segment(
                         cx,
                         SharedString::from(format!("extension-confirm-cancel-{}", plugin_id)),
                         "取消",
                         false,
                         true,
                         move |s, _, _| s.cancel_extension_pending(&cancel_key),
-                    ))
-                    .child(Self::segment(
+                    )
+                    .h(px(26.))
+                    .px(px(8.)),
+                )
+                .child(
+                    Self::segment(
                         cx,
                         SharedString::from(format!("extension-confirm-run-{}", plugin_id)),
                         "确认执行",
                         true,
                         true,
                         move |s, _, _| s.confirm_extension_pending(&plugin_key),
-                    )),
+                    )
+                    .h(px(26.))
+                    .px(px(8.)),
+                ),
+        );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(rgba(0x000000cc))
+                .occlude()
+                .child(card),
+        )
+    }
+
+    fn extension_request_action_button(
+        &self,
+        cx: &Context<Self>,
+        plugin_id: &str,
+        request_id: &str,
+        action: &SerialRequestAction,
+        can_run: bool,
+        large: bool,
+    ) -> Stateful<Div> {
+        let selected = action.selected;
+        let enabled = can_run;
+        let icon_only = action.icon_only && action.icon.is_some();
+        let primary = action.primary && !icon_only;
+        let plugin_id_owned = plugin_id.to_owned();
+        let request_id_owned = request_id.to_owned();
+        let action_id_owned = action.id.clone();
+        let bg = if !enabled {
+            0x1c222a
+        } else if selected || primary {
+            0x2b4028
+        } else {
+            0x222832
+        };
+        let fg = if !enabled {
+            0x667382
+        } else if selected || primary {
+            GREEN
+        } else {
+            TEXT
+        };
+        let large = large && !icon_only;
+        let mut button = row()
+            .id(SharedString::from(format!(
+                "extension-action-{}-{}-{}",
+                plugin_id, request_id, action.id
+            )))
+            .h(px(if large { 30. } else { 24. }))
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .bg(rgb(bg))
+            .text_color(rgb(fg))
+            .text_size(px(if large { 13. } else { 12. }));
+        if icon_only {
+            button = button.w(px(24.)).flex_shrink_0();
+        } else if large {
+            button = button.px(px(12.)).gap(px(5.));
+        } else {
+            button = button.px(px(6.)).gap(px(4.));
+        }
+        if let Some(icon) = action.icon.as_deref() {
+            button = button.child(
+                svg()
+                    .path(quick_icon(Some(icon)))
+                    .size(px(if large { 15. } else { 13. }))
+                    .flex_shrink_0()
+                    .text_color(rgb(if !enabled {
+                        0x667382
+                    } else if selected || primary {
+                        GREEN
+                    } else {
+                        BLUE
+                    })),
+            );
+        }
+        if !icon_only {
+            button = button.child(div().whitespace_nowrap().child(action.label.clone()));
+        }
+        if enabled {
+            let hover_bg = if selected { 0x34472e } else { 0x364250 };
+            button = button
+                .cursor_pointer()
+                .hover(move |d| d.bg(rgb(hover_bg)).text_color(rgb(TEXT)))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.request_extension_action(
+                        &plugin_id_owned,
+                        &request_id_owned,
+                        &action_id_owned,
+                    );
+                    cx.notify();
+                }));
+        }
+        let tooltip_label = action.label.clone();
+        button.tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+    }
+
+    fn extension_action_rows(
+        &self,
+        cx: &Context<Self>,
+        plugin_id: &str,
+        request_id: &str,
+        actions: Vec<&SerialRequestAction>,
+        can_run: bool,
+    ) -> Div {
+        let mut groups: Vec<(Option<String>, Vec<&SerialRequestAction>)> = Vec::new();
+        for action in actions {
+            if let Some((_, items)) = groups
+                .iter_mut()
+                .find(|(row, _)| *row == action.row)
+            {
+                items.push(action);
+            } else {
+                groups.push((action.row.clone(), vec![action]));
+            }
+        }
+        let mut block = col().w_full().gap_2();
+        for (_, items) in groups {
+            let (leading, trailing): (Vec<_>, Vec<_>) =
+                items.into_iter().partition(|action| !action.trailing);
+            let has_leading = !leading.is_empty();
+            let mut leading_row = row().flex_1().min_w_0().flex_wrap().gap_1();
+            for action in leading {
+                leading_row = leading_row.child(self.extension_request_action_button(
+                    cx, plugin_id, request_id, action, can_run, false,
+                ));
+            }
+            let mut row_wrap = row()
+                .w_full()
+                .items_start()
+                .gap_2()
+                .when(!has_leading, |d| d.justify_end());
+            if has_leading {
+                row_wrap = row_wrap.child(leading_row);
+            }
+            if !trailing.is_empty() {
+                let mut trailing_row = row().flex_shrink_0().gap_1();
+                for action in trailing {
+                    trailing_row = trailing_row.child(self.extension_request_action_button(
+                        cx, plugin_id, request_id, action, can_run, false,
+                    ));
+                }
+                row_wrap = row_wrap.child(trailing_row);
+            }
+            block = block.child(row_wrap);
+        }
+        block
+    }
+
+    fn extension_plugin_header(&self, plugin: &Plugin) -> Div {
+        let mut description = plugin.description.trim().to_owned();
+        if description.is_empty()
+            && let Some(state) = self.plugins.extensions.states.get(&plugin.id)
+            && let PageState::Ready(page) = &state.page
+        {
+            description = page.description.trim().to_owned();
+        }
+        let mut text = col()
+            .gap_0p5()
+            .px_2()
+            .child(muted(format!("{} · v{}", plugin.name, plugin.version)).text_size(px(11.)));
+        if !description.is_empty() {
+            text = text.child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(TEXT))
+                    .whitespace_normal()
+                    .child(description),
+            );
+        }
+        col()
+            .gap_2()
+            .pt_2()
+            .child(text)
+            .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+    }
+
+    fn extension_inactive_card(&self, cx: &Context<Self>, plugin: &Plugin) -> Stateful<Div> {
+        let id = plugin.id.clone();
+        col()
+            .id(SharedString::from(format!("extension-inactive-{}", plugin.id)))
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(LINE))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgb(PANEL)).border_color(rgb(BLUE)))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.toggle_extension(&id);
+                cx.notify();
+            }))
+            .child(
+                row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        svg()
+                            .path(plugin_icon_path(plugin.icon.as_deref()))
+                            .size(px(18.))
+                            .flex_shrink_0()
+                            .text_color(rgb(DIM)),
+                    )
+                    .child(
+                        col()
+                            .gap_0p5()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("插件未激活"))
+                            .child(muted("点击图标激活").text_size(px(12.)).whitespace_normal()),
+                    ),
             )
+    }
+
+    fn extension_table_card(
+        &self,
+        cx: &Context<Self>,
+        plugin_id: &str,
+        request_id: &str,
+        table: &SerialRequestTable,
+        can_run: bool,
+    ) -> Div {
+        let mut card = col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE));
+        if !table.title.trim().is_empty() || !table.actions.is_empty() {
+            let mut header = row().w_full().items_center().gap_1();
+            if !table.title.trim().is_empty() {
+                header = header.child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(DIM))
+                        .child(table.title.clone()),
+                );
+            }
+            if !table.actions.is_empty() {
+                header = header.child(div().flex_1());
+                for action in &table.actions {
+                    header = header.child(self.extension_request_action_button(
+                        cx, plugin_id, request_id, action, can_run, false,
+                    ));
+                }
+            }
+            card = card.child(header);
+        }
+        if table.columns.is_empty() {
+            return card;
+        }
+        let action_width = |action: &SerialRequestAction| -> f32 {
+            if action.icon_only {
+                24.
+            } else {
+                let text: f32 = action
+                    .label
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { 6. } else { 11. })
+                    .sum();
+                text + if action.icon.is_some() { 22. } else { 12. } + 4.
+            }
+        };
+        let row_actions_width = table
+            .rows
+            .iter()
+            .map(|item| {
+                if item.actions.is_empty() {
+                    0.
+                } else {
+                    item.actions
+                        .iter()
+                        .map(|action| action_width(action))
+                        .sum::<f32>()
+                        + (item.actions.len() - 1) as f32 * 4.
+                }
+            })
+            .fold(0., f32::max);
+        let mut head = row().w_full().items_center().gap_1().px(px(2.));
+        for column in &table.columns {
+            let mut cell = div()
+                .text_size(px(11.))
+                .text_color(rgb(DIM))
+                .truncate();
+            if let Some(width) = column.width {
+                cell = cell.w(px(f32::from(width))).flex_shrink_0();
+            } else {
+                cell = cell.flex_1().min_w_0();
+            }
+            if column.mono {
+                cell = cell.font_family("Consolas");
+            }
+            head = head.child(cell.child(column.label.clone()));
+        }
+        if row_actions_width > 0. {
+            head = head.child(div().w(px(row_actions_width)).flex_shrink_0());
+        }
+        card = card
+            .child(head)
+            .child(div().w_full().h(px(1.)).bg(rgb(LINE)));
+        if table.rows.is_empty() {
+            let empty = if table.empty.trim().is_empty() {
+                "暂无数据".to_string()
+            } else {
+                table.empty.clone()
+            };
+            return card.child(muted(empty).text_size(px(11.)).whitespace_normal());
+        }
+        for item in &table.rows {
+            let mut row_card = row().w_full().items_center().gap_1().px(px(2.)).py(px(2.));
+            for (index, column) in table.columns.iter().enumerate() {
+                let value = item
+                    .cells
+                    .get(index)
+                    .map(String::as_str)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("—");
+                let mut cell = div()
+                    .text_size(px(11.))
+                    .text_color(rgb(if item.disabled { DIM } else { TEXT }))
+                    .truncate();
+                if let Some(width) = column.width {
+                    cell = cell.w(px(f32::from(width))).flex_shrink_0();
+                } else {
+                    cell = cell.flex_1().min_w_0();
+                }
+                if column.mono {
+                    cell = cell.font_family("Consolas");
+                }
+                row_card = row_card.child(cell.child(value.to_owned()));
+            }
+            if !item.actions.is_empty() {
+                let mut ops = row()
+                    .w(px(row_actions_width))
+                    .flex_shrink_0()
+                    .justify_end()
+                    .gap_1();
+                for action in &item.actions {
+                    ops = ops.child(self.extension_request_action_button(
+                        cx, plugin_id, request_id, action, can_run, false,
+                    ));
+                }
+                row_card = row_card.child(ops);
+            } else if row_actions_width > 0. {
+                row_card = row_card.child(div().w(px(row_actions_width)).flex_shrink_0());
+            }
+            card = card.child(row_card);
+        }
+        card
     }
 
     fn extension_page_view(
@@ -1757,23 +2750,9 @@ impl Desktop {
     ) -> Div {
         let plugin_id = plugin.id.clone();
         let active = self.plugins.extensions.is_active(&plugin_id);
-        let state_snapshot = self
-            .plugins
-            .extensions
-            .states
-            .get(&plugin_id)
-            .map(|state| {
-                (
-                    state.selected_request.clone(),
-                    state.execute.as_ref().map(|run| run.label.clone()),
-                    state.outcome.clone(),
-                    state.pending_confirm.as_ref().map(|pending| {
-                        (pending.label.clone(), pending.confirm.clone(), pending.input.clone())
-                    }),
-                    state.message.clone(),
-                    state.open_select.clone(),
-                )
-            });
+        if !active {
+            return div().child(self.extension_inactive_card(cx, plugin));
+        }
         let page_state = self
             .plugins
             .extensions
@@ -1782,23 +2761,19 @@ impl Desktop {
             .map(|state| match &state.page {
                 PageState::Unloaded => 0u8,
                 PageState::Loading { .. } => 1,
-                PageState::Ready(page) => {
-                    let selected = state.selected_request.as_deref();
-                    let _ = (page, selected);
-                    2
-                }
+                PageState::Ready(_) => 2,
                 PageState::Failed { .. } => 3,
             })
             .unwrap_or(0);
         if page_state == 0 || page_state == 1 {
             return col()
-                .gap_2()
-                .p_3()
+                .gap_1()
+                .p_2()
                 .rounded_md()
                 .bg(rgb(BG))
                 .border_1()
                 .border_color(rgb(LINE))
-                .child(muted("正在向插件请求扩展页面…"));
+                .child(muted("正在加载扩展页面…"));
         }
         if page_state == 3 {
             let error = self
@@ -1813,8 +2788,8 @@ impl Desktop {
                 .unwrap_or_default();
             let retry_id = plugin_id.clone();
             return col()
-                .gap_2()
-                .p_3()
+                .gap_1()
+                .p_2()
                 .rounded_md()
                 .bg(rgb(BG))
                 .border_1()
@@ -1844,14 +2819,15 @@ impl Desktop {
             Some(PageState::Ready(page)) => page.clone(),
             _ => return col(),
         };
-        let selected_request_id = state_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.0.clone())
-            .or_else(|| page.requests.first().map(|request| request.id.clone()));
-        let selected_request = selected_request_id.as_deref().and_then(|id| {
-            page.requests.iter().find(|request| request.id == id).cloned()
-        });
-        if let Some(request) = &selected_request {
+        let selected_map = self
+            .plugins
+            .extensions
+            .states
+            .get(&plugin_id)
+            .map(|state| state.selected_requests.clone())
+            .unwrap_or_default();
+        let selected_requests = selected_request_templates(&page, &selected_map);
+        for request in &selected_requests {
             self.ensure_extension_inputs(&plugin_id, request, window, cx);
         }
         let state_snapshot = self
@@ -1863,14 +2839,12 @@ impl Desktop {
                 (
                     state.execute.as_ref().map(|run| run.label.clone()),
                     state.outcome.clone(),
-                    state.pending_confirm.as_ref().map(|pending| {
-                        (pending.label.clone(), pending.confirm.clone(), pending.input.clone())
-                    }),
+                    state.pending_confirm.is_some(),
                     state.message.clone(),
                 )
             });
         let (executing_label, outcome, pending_confirm, message) =
-            state_snapshot.unwrap_or((None, None, None, None));
+            state_snapshot.unwrap_or((None, None, false, None));
         let execution_available = self.extension_generation(&plugin_id).is_some();
         let host_present = self.plugins.host.is_some();
         let host_running = self.plugins.running_for(&plugin_id);
@@ -1879,22 +2853,13 @@ impl Desktop {
             && host_present
             && !host_running
             && executing_label.is_none()
-            && pending_confirm.is_none();
+            && !pending_confirm;
         let can_run = idle && execution_available;
-        let mut body = col().gap_3();
-        if !page.description.trim().is_empty() {
-            body = body.child(muted(page.description.clone()).whitespace_normal());
-        }
+        let mut body = col().gap_2();
         if let Some(note) = self.extension_detection_note(plugin) {
             body = body.child(note);
         }
-        if !active {
-            body = body.child(
-                muted("当前扩展未激活：点击标签上的扩展图标激活后即可编辑参数、预览并执行操作。")
-                    .text_color(rgb(0xf1c27d))
-                    .whitespace_normal(),
-            );
-        } else if !execution_available {
+        if !execution_available {
             body = body.child(muted("连接串口后可执行操作；扩展页面描述和帧预览仍可用。"));
         }
         if let Some(message) = message {
@@ -1914,17 +2879,64 @@ impl Desktop {
                 can_run,
             ));
         }
-        if let Some(request) = selected_request {
+        for (card_title, templates) in request_groups(&page) {
+            let Some(first) = templates.first().copied() else {
+                continue;
+            };
+            let group_key = request_card_key(first);
+            let request_id = selected_map
+                .get(&group_key)
+                .map(String::as_str)
+                .filter(|id| templates.iter().any(|template| template.id == *id))
+                .unwrap_or(first.id.as_str());
+            let Some(request) = templates
+                .iter()
+                .find(|template| template.id == request_id)
+                .copied()
+                .cloned()
+            else {
+                continue;
+            };
             let mut request_card = col()
-                .gap_3()
-                .p_3()
+                .gap_2()
+                .p_2()
                 .rounded_md()
                 .bg(rgb(BG))
                 .border_1()
                 .border_color(rgb(LINE));
-            if page.requests.len() > 1 {
+            let header_actions: Vec<&SerialRequestAction> = request
+                .actions
+                .iter()
+                .filter(|action| action.header)
+                .collect();
+            let has_header_actions = !header_actions.is_empty();
+            if card_title.is_some() || has_header_actions {
+                let title = card_title
+                    .clone()
+                    .unwrap_or_else(|| request.label.clone());
+                let mut header = row()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title));
+                if has_header_actions {
+                    header = header.child(div().flex_1());
+                    for action in header_actions.iter().copied() {
+                        header = header.child(self.extension_request_action_button(
+                            cx,
+                            &plugin_id,
+                            &request.id,
+                            action,
+                            can_run,
+                            false,
+                        ));
+                    }
+                }
+                request_card = request_card.child(header);
+            }
+            if templates.len() > 1 {
                 let mut selector = row().flex_wrap().items_stretch().gap_1();
-                for template in &page.requests {
+                for template in templates.iter().copied() {
                     let request_key = template.id.clone();
                     let selected = template.id == request.id;
                     let key = plugin.id.clone();
@@ -1942,17 +2954,17 @@ impl Desktop {
                                 s.select_extension_request(&key, &request_key);
                             },
                         )
-                        .w(px(100.))
+                        .w(px(96.))
                         .flex_auto()
                         .min_w_0()
                         .h_auto()
-                        .min_h(px(28.))
-                        .py_1()
+                        .min_h(px(24.))
+                        .py(px(2.))
                         .whitespace_normal(),
                     );
                 }
                 request_card = request_card.child(selector);
-            } else {
+            } else if card_title.is_none() && !has_header_actions {
                 request_card = request_card.child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1963,6 +2975,20 @@ impl Desktop {
                 request_card = request_card
                     .child(muted(request.description.clone()).whitespace_normal());
             }
+            let row_actions: Vec<&SerialRequestAction> = request
+                .actions
+                .iter()
+                .filter(|action| action.row.is_some() && !action.header)
+                .collect();
+            if !row_actions.is_empty() {
+                request_card = request_card.child(self.extension_action_rows(
+                    cx,
+                    &plugin_id,
+                    &request.id,
+                    row_actions,
+                    can_run,
+                ));
+            }
             let values = self
                 .plugins
                 .extensions
@@ -1971,7 +2997,7 @@ impl Desktop {
                 .and_then(|state| state.drafts.get(&request.id))
                 .map(|draft| draft.values.clone())
                 .unwrap_or_else(|| request.initial_values());
-            let mut fields = row().flex_wrap().items_start().gap_2();
+            let mut fields = row().flex_wrap().items_start().gap(px(6.));
             for field in request.visible_fields(&values) {
                 fields = fields.child(self.extension_field_control(
                     cx,
@@ -1983,9 +3009,20 @@ impl Desktop {
                 ));
             }
             if request.fields.is_empty() {
-                request_card = request_card.child(muted("该请求没有输入参数。"));
+                if request.actions.is_empty() && request.table.is_none() {
+                    request_card = request_card.child(muted("该请求没有输入参数。"));
+                }
             } else {
                 request_card = request_card.child(fields);
+            }
+            if let Some(table) = request.table.as_ref() {
+                request_card = request_card.child(self.extension_table_card(
+                    cx,
+                    &plugin_id,
+                    &request.id,
+                    table,
+                    can_run,
+                ));
             }
             let has_preview =
                 self.extension_preview_available(&plugin_id) && request.preview;
@@ -2094,53 +3131,81 @@ impl Desktop {
             } else {
                 true
             };
-            let submit_enabled = can_run && preview_ready;
-            let submit_label = if request.submit_label.trim().is_empty() {
-                "发送请求".to_string()
-            } else {
-                request.submit_label.clone()
-            };
-            let submit_plugin = plugin_id.clone();
-            let submit_hint = if !active {
-                Some("请先激活扩展")
-            } else if !execution_available {
-                Some("请先连接串口")
-            } else if has_preview && !preview_ready {
-                Some("等待有效帧预览")
-            } else if executing_label.is_some() {
-                Some("执行中")
-            } else if pending_confirm.is_some() {
-                Some("请先确认或取消当前操作")
-            } else {
-                None
-            };
-            let mut footer = row().gap_2().flex_wrap().child(
-                Self::segment(
-                    cx,
-                    SharedString::from(format!("extension-submit-{}", plugin.id)),
-                    submit_label,
-                    true,
-                    submit_enabled,
-                    move |s, _, _| s.request_extension_submit(&submit_plugin),
-                )
-                .h(px(30.))
-                .px_3(),
-            );
-            if let Some(hint) = submit_hint {
-                footer = footer.child(muted(hint));
+            let show_submit = !request.fields.is_empty()
+                || !request.submit_label.trim().is_empty()
+                || (request.actions.is_empty() && request.table.is_none());
+            let footer_actions: Vec<&SerialRequestAction> = request
+                .actions
+                .iter()
+                .filter(|action| !action.header && action.row.is_none())
+                .collect();
+            if show_submit || !footer_actions.is_empty() {
+                let submit_enabled = can_run && preview_ready;
+                let submit_label = if request.submit_label.trim().is_empty() {
+                    "发送请求".to_string()
+                } else {
+                    request.submit_label.clone()
+                };
+                let submit_plugin = plugin_id.clone();
+                let submit_request = request.id.clone();
+                let submit_id = SharedString::from(format!(
+                    "extension-submit-{}-{}",
+                    plugin.id, request.id
+                ));
+                let submit_hint = if !active {
+                    Some("请先激活扩展")
+                } else if !execution_available {
+                    Some("请先连接串口")
+                } else if has_preview && !preview_ready {
+                    Some("等待有效帧预览")
+                } else if executing_label.is_some() {
+                    Some("执行中")
+                } else if pending_confirm {
+                    Some("请先确认或取消当前操作")
+                } else {
+                    None
+                };
+                let mut footer = row().gap_2().flex_wrap().items_center();
+                for action in footer_actions {
+                    footer = footer.child(self.extension_request_action_button(
+                        cx,
+                        &plugin_id,
+                        &request.id,
+                        action,
+                        can_run,
+                        true,
+                    ));
+                }
+                if show_submit {
+                    footer = footer.child(
+                        Self::segment(
+                            cx,
+                            submit_id,
+                            submit_label,
+                            true,
+                            submit_enabled,
+                            move |s, _, _| {
+                                s.request_extension_submit(&submit_plugin, &submit_request)
+                            },
+                        )
+                        .h(px(30.))
+                        .px_3(),
+                    );
+                    if let Some(hint) = submit_hint {
+                        footer = footer.child(muted(hint));
+                    }
+                }
+                request_card = request_card.child(footer);
             }
-            request_card = request_card.child(footer);
             body = body.child(request_card);
         }
-        if let Some((label, confirm, input)) = pending_confirm {
-            let pending = PendingExtension {
-                label,
-                confirm,
-                input,
-            };
-            body = body.child(self.extension_confirm_card(cx, &plugin_id, &pending));
+        if ext.observe && active {
+            body = body.child(self.observer_card(&plugin_id));
         }
-        if let Some(label) = executing_label {
+        let outcome_present = outcome.is_some();
+        if !outcome_present
+            && let Some(label) = executing_label.as_deref()
+        {
             let cancel_id = plugin_id.clone();
             body = body.child(
                 row()
@@ -2163,8 +3228,16 @@ impl Desktop {
             );
         }
         if let Some(outcome) = outcome {
+            let outcome_executing = executing_label.as_deref();
             match outcome {
-                Ok(result) => body = body.child(self.extension_result_card(&result)),
+                Ok(result) => {
+                    body = body.child(self.extension_result_card(
+                        cx,
+                        &plugin_id,
+                        &result,
+                        outcome_executing,
+                    ));
+                }
                 Err(error) => {
                     body = body.child(
                         col()
@@ -2175,9 +3248,22 @@ impl Desktop {
                             .border_1()
                             .border_color(rgb(LINE))
                             .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("最近响应"),
+                                row()
+                                    .h(px(22.))
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("最近响应"),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(self.extension_outcome_status(
+                                        cx,
+                                        &plugin_id,
+                                        outcome_executing,
+                                        false,
+                                    )),
                             )
                             .child(
                                 div()
@@ -2189,7 +3275,6 @@ impl Desktop {
                 }
             }
         }
-        let _ = ext;
         let open_id = plugin.id.clone();
         body = body.child(
             row()
@@ -2237,8 +3322,9 @@ impl Desktop {
     }
 
     fn observer_card(&self, id: &str) -> Div {
-        let mut card = col().gap_1();
-        let Some(state) = self.plugins.extensions.state(id) else { return card };
+        let Some(state) = self.plugins.extensions.state(id) else {
+            return col();
+        };
         let observer = &state.observer;
         let status = if let Some(error) = &observer.error {
             format!("观察失败 · {error}")
@@ -2249,19 +3335,239 @@ impl Desktop {
         } else {
             "观察已停止 · 重新激活扩展可重试".into()
         };
-        card = card.child(muted(status).whitespace_normal());
+        let title = observer
+            .panel
+            .as_ref()
+            .map(|panel| panel.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "当前队列与播放信息".into());
+        let mut card = col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().flex_1())
+                    .child(muted(status).text_size(px(11.)).whitespace_normal()),
+            );
         if let Some(panel) = &observer.panel {
-            if !panel.title.is_empty() {
-                card = card.child(div().text_size(px(13.)).child(panel.title.clone()));
-            }
             for [name, value] in &panel.rows {
-                card = card.child(muted(format!("{name}  {value}")).whitespace_normal());
+                card = card.child(
+                    row()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(84.))
+                                .flex_shrink_0()
+                                .text_size(px(12.))
+                                .text_color(rgb(DIM))
+                                .whitespace_normal()
+                                .child(name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT))
+                                .whitespace_normal()
+                                .child(value.clone()),
+                        ),
+                );
             }
             for line in &panel.logs {
-                card = card.child(muted(line.clone()).whitespace_normal());
+                card = card.child(muted(line.clone()).text_size(px(12.)).whitespace_normal());
             }
         }
         card
+    }
+
+    fn extension_dialog_overlay(
+        &mut self,
+        plugin: &Plugin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let plugin_id = plugin.id.clone();
+        let dialog = {
+            let state = self.plugins.extensions.states.get(&plugin_id)?;
+            let dialog_id = state.open_dialog.clone()?;
+            let PageState::Ready(page) = &state.page else {
+                return None;
+            };
+            page.dialogs
+                .iter()
+                .find(|dialog| dialog.id == dialog_id)
+                .cloned()?
+        };
+        self.ensure_extension_inputs(&plugin_id, &dialog, window, cx);
+        let active = self.plugins.extensions.is_active(&plugin_id);
+        let values = self
+            .plugins
+            .extensions
+            .states
+            .get(&plugin_id)
+            .and_then(|state| state.drafts.get(&dialog.id))
+            .map(|draft| draft.values.clone())
+            .unwrap_or_else(|| dialog.initial_values());
+        let state_snapshot = self
+            .plugins
+            .extensions
+            .states
+            .get(&plugin_id)
+            .map(|state| {
+                let outcome_error = match &state.outcome {
+                    Some(Err(error)) => Some(error.clone()),
+                    _ => None,
+                };
+                (
+                    state.execute.as_ref().map(|run| run.label.clone()),
+                    outcome_error,
+                    state.message.clone(),
+                )
+            })
+            .unwrap_or((None, None, None));
+        let (executing_label, outcome_error, message) = state_snapshot;
+        let host_present = self.plugins.host.is_some();
+        let host_running = self.plugins.running_for(&plugin_id);
+        let can_submit = active
+            && !self.plugins.busy
+            && host_present
+            && !host_running
+            && executing_label.is_none()
+            && self.extension_generation(&plugin_id).is_some();
+        let mut card = col()
+            .gap_2()
+            .w_full()
+            .max_w(px(360.))
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE))
+            .shadow_lg()
+            .child(
+                row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(dialog.label.clone()),
+                    )
+                    .child(div().flex_1())
+                    .when_some(executing_label.clone(), |d, label| {
+                        d.child(muted(format!("执行中… {label}")))
+                    }),
+            );
+        if !dialog.description.trim().is_empty() {
+            card = card.child(muted(dialog.description.clone()).whitespace_normal());
+        }
+        if !active {
+            card = card.child(
+                muted("当前扩展未激活：点击标签上的扩展图标激活后即可编辑参数并执行操作。")
+                    .text_color(rgb(0xf1c27d))
+                    .whitespace_normal(),
+            );
+        }
+        if let Some(message) = message {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xf1c27d))
+                    .whitespace_normal()
+                    .child(message),
+            );
+        }
+        if !dialog.fields.is_empty() {
+            let mut fields = row().flex_wrap().items_start().gap(px(6.));
+            for field in dialog.visible_fields(&values) {
+                fields = fields.child(self.extension_field_control(
+                    cx,
+                    &plugin_id,
+                    &dialog.id,
+                    field,
+                    &values,
+                    active,
+                ));
+            }
+            card = card.child(fields);
+        }
+        if let Some(error) = outcome_error {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xff8989))
+                    .whitespace_normal()
+                    .child(format!("执行失败 · {error}")),
+            );
+        }
+        let cancel_id = plugin_id.clone();
+        let cancel_run_id = plugin_id.clone();
+        let submit_id = plugin_id.clone();
+        let dialog_id = dialog.id.clone();
+        let submit_label = if dialog.submit_label.trim().is_empty() {
+            "提交".to_string()
+        } else {
+            dialog.submit_label.clone()
+        };
+        let mut buttons = row().w_full().justify_end().items_center().gap_2();
+        if executing_label.is_some() {
+            buttons = buttons.child(Self::segment(
+                cx,
+                SharedString::from(format!("extension-dialog-cancel-run-{}", plugin.id)),
+                "取消运行",
+                false,
+                true,
+                move |s, _, _| s.cancel_extension_run(&cancel_run_id),
+            )
+            .h(px(26.))
+            .px(px(8.)));
+        }
+        buttons = buttons
+            .child(Self::segment(
+                cx,
+                SharedString::from(format!("extension-dialog-cancel-{}", plugin.id)),
+                "取消",
+                false,
+                executing_label.is_none(),
+                move |s, _, _| s.cancel_extension_dialog(&cancel_id),
+            ))
+            .child(Self::segment(
+                cx,
+                SharedString::from(format!("extension-dialog-submit-{}", plugin.id)),
+                submit_label,
+                true,
+                can_submit,
+                move |s, _, _| s.request_extension_dialog_submit(&submit_id, &dialog_id),
+            )
+            .h(px(26.))
+            .px(px(8.)));
+        card = card.child(buttons);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(rgba(0x000000cc))
+                .occlude()
+                .child(card),
+        )
     }
 
     pub(crate) fn extension_panel(
@@ -2296,61 +3602,103 @@ impl Desktop {
                     .cloned()
             })
             .or_else(|| available.first().cloned());
+        let header = selected
+            .as_ref()
+            .map(|(plugin, _)| self.extension_plugin_header(plugin));
+        let scroll_handle = selected
+            .as_ref()
+            .map(|(plugin, _)| {
+                self.plugins
+                    .extensions
+                    .state_mut(&plugin.id)
+                    .scroll
+                    .clone()
+            })
+            .unwrap_or_default();
         let mut content = col().gap_2();
+        let mut dialog_plugin: Option<Plugin> = None;
         if let Some((plugin, ext)) = selected {
             if let Some(message) = &self.plugins.extensions.message {
                 content = content.child(muted(message.clone()).whitespace_normal());
             }
-            if ext.observe && self.plugins.extensions.is_active(&plugin.id) {
-                content = content.child(self.observer_card(&plugin.id));
-            }
             let detail = if ext.describe.is_some() {
-                self.extension_page_view(cx, &plugin, &ext, window)
+                if self.plugins.extensions.is_active(&plugin.id) {
+                    dialog_plugin = Some(plugin.clone());
+                    self.extension_page_view(cx, &plugin, &ext, window)
+                } else {
+                    div().child(self.extension_inactive_card(cx, &plugin))
+                }
             } else {
                 self.extension_no_page_view(&plugin)
             };
             content = content.child(detail);
         }
-        col()
+        let overlay = if let Some(plugin) = dialog_plugin.as_ref() {
+            if let Some(overlay) = self.extension_dialog_overlay(plugin, window, cx) {
+                Some(overlay)
+            } else {
+                self.extension_confirm_overlay(plugin, cx)
+            }
+        } else {
+            None
+        };
+        let mut base = col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(tabs)
-            .child(
-                div()
-                    .id("extension-panel-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .px_3()
-                    .pt_2()
-                    .pb_3()
-                    .child(content),
-            )
+            .child(tabs);
+        if let Some(header) = header {
+            base = base.child(header);
+        }
+        base = base.child(
+            div()
+                .id("extension-panel-scroll")
+                .track_scroll(&scroll_handle)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .px_2()
+                .pt_2()
+                .pb_2()
+                .child(content),
+        );
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(base);
+        if let Some(overlay) = overlay {
+            root = root.child(overlay);
+        }
+        root
     }
 }
 
 #[cfg(test)]
 mod layout_tests {
-    use super::{QUICK_WIDTH, SerialFieldKind, field_width, quick_icon};
+    use super::{QUICK_WIDTH, SerialFieldKind, field_width, plugin_icon_path, quick_icon};
 
     #[test]
     fn card_widths_allow_readable_rows() {
-        // 5px splitter, two levels of 12px padding and the card border.
-        let inner = |pane: f32| pane - 5. - 4. * 12. - 2.;
+        // 5px splitter, two levels of 8px compact padding and the card border.
+        let inner = |pane: f32| pane - 5. - 4. * 8. - 2.;
         let columns = |pane| ((inner(pane) + 6.) / (QUICK_WIDTH + 6.)).floor() as usize;
         assert_eq!([280., 320., 520.].map(columns), [1, 2, 3]);
-        let pair = field_width(SerialFieldKind::Hex) + 8. + field_width(SerialFieldKind::Select);
+        let pair = field_width(SerialFieldKind::Hex) + 6. + field_width(SerialFieldKind::Select);
         assert!(inner(320.) < pair && pair <= inner(520.));
         assert!(field_width(SerialFieldKind::Bytes) > inner(320.));
+        let numbers = field_width(SerialFieldKind::Number) * 2. + 6.;
+        assert!(numbers <= inner(280.), "two compact number fields fit one row");
     }
 
     #[test]
-    fn shortcut_icons_resolve_to_bundled_assets() {
-        for name in ["info", "cpu", "search", "refresh", "grid"] {
+    fn plugin_and_shortcut_icons_resolve_to_bundled_assets() {
+        for name in ["info", "cpu", "search", "refresh", "grid", "upload", "download", "plus", "trash", "volume-2"] {
             let path = quick_icon(Some(name));
             assert_ne!(path, "icons/zap.svg", "{name}");
             assert!(
@@ -2362,6 +3710,13 @@ mod layout_tests {
         assert_eq!(quick_icon(Some("missing-icon-123")), quick_icon(None));
         assert!(
             gpui::AssetSource::load(&crate::AppAssets, &quick_icon(None))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(plugin_icon_path(Some("voice")), "icons/voice.svg");
+        assert_eq!(plugin_icon_path(Some("missing-icon-123")), "icons/plug-zap.svg");
+        assert!(
+            gpui::AssetSource::load(&crate::AppAssets, &plugin_icon_path(Some("voice")))
                 .unwrap()
                 .is_some()
         );
@@ -2388,7 +3743,11 @@ impl Desktop {
             return false;
         };
         assert!(page.requests.iter().any(|request| request.id == "demo_request"));
-        let selected = state.selected_request.clone().unwrap_or_default();
+        let selected = selected_request_templates(page, &state.selected_requests)
+            .into_iter()
+            .next()
+            .map(|request| request.id)
+            .unwrap_or_default();
         if let Some(draft) = state.drafts.get(&selected)
             && selected == "demo_request"
             && (draft.preview_inflight.is_some()
@@ -2444,6 +3803,53 @@ fn extension_toggle_allows_multiple_active_and_is_reversible() {
     assert!(extensions.is_active("test.b"));
 }
 
+    #[core::prelude::v1::test]
+fn request_card_groups_keep_order_and_selection() {
+    fn request(id: &str, card: Option<&str>) -> SerialRequestTemplate {
+        SerialRequestTemplate {
+            id: id.into(),
+            card: card.map(str::to_owned),
+            label: id.into(),
+            description: String::new(),
+            submit_label: "Run".into(),
+            confirm: None,
+            preview: false,
+            fields: vec![],
+            actions: vec![],
+            table: None,
+        }
+    }
+    let page = SerialPage {
+        version: 1,
+        title: "Cards".into(),
+        description: "demo".into(),
+        quick_actions: vec![],
+        requests: vec![
+            request("settings", Some("TTS 设定")),
+            request("manage", Some("方案")),
+            request("edit", Some("方案")),
+            request("plain", None),
+        ],
+        dialogs: vec![],
+    };
+    assert!(page.valid());
+    let groups = request_groups(&page);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].0.as_deref(), Some("TTS 设定"));
+    assert_eq!(groups[0].1.len(), 1);
+    assert_eq!(groups[1].0.as_deref(), Some("方案"));
+    assert_eq!(groups[1].1.len(), 2);
+    assert_eq!(groups[2].0, None);
+
+    let mut selected = BTreeMap::new();
+    selected.insert("方案".into(), "edit".into());
+    let ids: Vec<String> = selected_request_templates(&page, &selected)
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(ids, vec!["settings", "edit", "plain"]);
+}
+
 #[core::prelude::v1::test]
 fn extension_page_initialization_preserves_request_defaults_and_preview_schedule() {
     let page = SerialPage {
@@ -2459,6 +3865,7 @@ fn extension_page_initialization_preserves_request_defaults_and_preview_schedule
         }],
         requests: vec![SerialRequestTemplate {
             id: "read".into(),
+            card: None,
             label: "Read".into(),
             description: String::new(),
             submit_label: "Send".into(),
@@ -2476,16 +3883,165 @@ fn extension_page_initialization_preserves_request_defaults_and_preview_schedule
                 step: None,
                 visible_when: vec![],
             }],
+            actions: vec![],
+            table: None,
         }],
+        dialogs: vec![],
     };
     assert!(page.valid());
     let mut extensions = Extensions::default();
     extensions.initialize_page("test.a", page, true);
     let state = extensions.state("test.a").unwrap();
-    assert_eq!(state.selected_request.as_deref(), Some("read"));
+    assert_eq!(state.selected_requests.get(""), Some(&"read".to_string()));
     let draft = state.drafts.get("read").unwrap();
     assert_eq!(draft.values["count"], "2");
     assert!(draft.preview_due.is_some());
+}
+
+#[core::prelude::v1::test]
+fn quiet_refresh_preserves_page_state_and_drafts() {
+    let page = SerialPage {
+        version: 1,
+        title: "TTS".into(),
+        description: String::new(),
+        quick_actions: vec![],
+        requests: vec![SerialRequestTemplate {
+            id: "settings".into(),
+            card: Some("TTS 设定".into()),
+            label: "TTS 设定".into(),
+            description: String::new(),
+            submit_label: "保存设置".into(),
+            confirm: None,
+            preview: false,
+            fields: vec![SerialRequestField {
+                id: "rate".into(),
+                label: "语速".into(),
+                kind: SerialFieldKind::Number,
+                default: "0".into(),
+                placeholder: String::new(),
+                options: vec![],
+                min: Some(-10),
+                max: Some(10),
+                step: None,
+                visible_when: vec![],
+            }],
+            actions: vec![],
+            table: None,
+        }],
+        dialogs: vec![],
+    };
+    let mut extensions = Extensions::default();
+    extensions.initialize_page("test.tts", page.clone(), false);
+    let state = extensions.state_mut("test.tts");
+    state
+        .drafts
+        .get_mut("settings")
+        .unwrap()
+        .values
+        .insert("rate".into(), "7".into());
+    state.refresh_requested = true;
+    let mut updated = page;
+    updated.title = "TTS refreshed".into();
+    updated.requests[0].fields[0].default = "3".into();
+    extensions.apply_quiet_page("test.tts", updated, false);
+    let state = extensions.state("test.tts").unwrap();
+    match &state.page {
+        PageState::Ready(page) => assert_eq!(page.title, "TTS refreshed"),
+        _ => panic!("page should remain ready during quiet refresh"),
+    }
+    assert_eq!(state.drafts["settings"].values["rate"], "7");
+    assert_eq!(state.selected_requests.get("TTS 设定"), Some(&"settings".to_string()));
+    assert!(!state.refresh_requested);
+    assert!(state.refresh_token.is_none());
+}
+
+#[core::prelude::v1::test]
+fn execute_table_updates_patch_cells_and_actions_in_place() {
+    use rustcom_plugin_host::{SerialActionStateUpdate, SerialTableColumn, SerialTableRow};
+    let action = SerialRequestAction {
+        id: "toggle_0".into(),
+        label: "启用".into(),
+        icon: Some("toggle-right".into()),
+        selected: true,
+        dialog: None,
+        trailing: false,
+        reload: false,
+        row: None,
+        confirm: None,
+        header: false,
+        icon_only: true,
+        primary: false,
+    };
+    let mut page = SerialPage {
+        version: 1,
+        title: "TTS".into(),
+        description: String::new(),
+        quick_actions: vec![],
+        requests: vec![SerialRequestTemplate {
+            id: "scheme_panel".into(),
+            card: Some("方案".into()),
+            label: "方案".into(),
+            description: String::new(),
+            submit_label: String::new(),
+            confirm: None,
+            preview: false,
+            fields: vec![],
+            actions: vec![],
+            table: Some(SerialRequestTable {
+                title: "规则列表".into(),
+                columns: vec![
+                    SerialTableColumn {
+                        id: "no".into(),
+                        label: "序号".into(),
+                        width: Some(32),
+                        mono: true,
+                    },
+                    SerialTableColumn {
+                        id: "speech".into(),
+                        label: "播放内容".into(),
+                        width: None,
+                        mono: false,
+                    },
+                ],
+                rows: vec![SerialTableRow {
+                    id: "rule_0".into(),
+                    cells: vec!["1".into(), "网络正常".into()],
+                    disabled: false,
+                    actions: vec![action],
+                }],
+                empty: String::new(),
+                actions: vec![],
+            }),
+        }],
+        dialogs: vec![],
+    };
+    assert!(page.valid());
+    let updates = vec![SerialTableRowUpdate {
+        request: "scheme_panel".into(),
+        row: "rule_0".into(),
+        disabled: Some(true),
+        cells: vec!["1".into(), "电源断开".into()],
+        actions: vec![SerialActionStateUpdate {
+            id: "toggle_0".into(),
+            selected: false,
+        }],
+    }];
+    assert!(apply_table_updates(&mut page, &updates));
+    let row = &page.requests[0].table.as_ref().unwrap().rows[0];
+    assert!(row.disabled);
+    assert_eq!(row.cells[1], "电源断开");
+    assert!(!row.actions[0].selected);
+    assert!(!apply_table_updates(&mut page, &updates));
+    assert!(!apply_table_updates(
+        &mut page,
+        &[SerialTableRowUpdate {
+            request: "scheme_panel".into(),
+            row: "rule_9".into(),
+            disabled: Some(false),
+            cells: vec![],
+            actions: vec![],
+        }]
+    ));
 }
 
 #[core::prelude::v1::test]
@@ -2493,6 +4049,9 @@ fn extension_tab_label_prefers_tab_then_loaded_page_title() {
     let plugin = Plugin {
         id: "test.observer".into(),
         name: "内容识别".into(),
+        description: String::new(),
+        short_name: None,
+        icon: None,
         version: "0.1.0".into(),
         source: "test".into(),
         enabled: true,
@@ -2512,6 +4071,7 @@ fn extension_tab_label_prefers_tab_then_loaded_page_title() {
         description: String::new(),
         quick_actions: vec![],
         requests: vec![],
+        dialogs: vec![],
     });
     assert_eq!(extension_tab_label(&plugin, Some(&ready)), "内容播报");
     assert_eq!(
@@ -2521,4 +4081,17 @@ fn extension_tab_label_prefers_tab_then_loaded_page_title() {
     let mut with_tab = plugin.clone();
     with_tab.tab = Some("短名".into());
     assert_eq!(extension_tab_label(&with_tab, Some(&ready)), "短名");
+    let mut with_short_name = plugin.clone();
+    with_short_name.short_name = Some("TTS".into());
+    assert_eq!(
+        extension_tab_label(&with_short_name, Some(&PageState::Unloaded)),
+        "TTS"
+    );
+    assert_eq!(
+        extension_tab_label(&with_short_name, Some(&ready)),
+        "TTS"
+    );
+    let mut both = with_short_name;
+    both.tab = Some("设置".into());
+    assert_eq!(extension_tab_label(&both, Some(&ready)), "设置");
 }

@@ -141,7 +141,7 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 
 ## 串口扩展描述 v4
 
-`serial_extensions` 是清单可选对象，仅 API v8 识别；扩展描述本身不改变 JSON Lines 协议版本。v4 不再接受 v1–v3 静态面板/工具栏/浮动描述：扩展区需要展示什么，完全由插件通过离线 `describe` 命令返回的 `SerialPage` 动态描述，宿主用原生 GPUI 统一渲染。清单顶层 `tab` 与 `serial_extensions` 组合定义三种形态：只声明有效 `serial_extensions` 而无 `tab` 是仅扩展页插件，不生成左侧页签和独立页，始终跟随串口页端口；两者同时声明为 Tab + 扩展页插件，可在自有页选择端口；只声明 `tab` 为仅 Tab 插件。API v7 的 `contributes.tabs` 只是自有 Tab 页内部页签。未知版本或无效描述会被宿主跳过，但不影响已声明的插件自有页签和命令；有效描述必须包含完整的页面能力（`describe` + `execute` 成对出现，可带 `preview`）、`detection` 或 `decode` 之一。扩展标签显示名优先使用 `tab`，未声明 `tab` 时在 `describe` 加载后使用页面 `title`，加载前暂用插件 `name`。
+`serial_extensions` 是清单可选对象，仅 API v8 识别；扩展描述本身不改变 JSON Lines 协议版本。v4 不再接受 v1–v3 静态面板/工具栏/浮动描述：扩展区需要展示什么，完全由插件通过离线 `describe` 命令返回的 `SerialPage` 动态描述，宿主用原生 GPUI 统一渲染。清单顶层 `tab` 与 `serial_extensions` 组合定义三种形态：只声明有效 `serial_extensions` 而无 `tab` 是仅扩展页插件，不生成左侧页签和独立页，始终跟随串口页端口；两者同时声明为 Tab + 扩展页插件，可在自有页选择端口；只声明 `tab` 为仅 Tab 插件。API v7 的 `contributes.tabs` 只是自有 Tab 页内部页签。未知版本或无效描述会被宿主跳过，但不影响已声明的插件自有页签和命令；有效描述必须包含完整的页面能力（`describe` + `execute` 成对出现，可带 `preview`）、`detection` 或 `decode` 之一。扩展标签显示名优先使用 `tab`，其次清单 `short_name`，均未声明时在激活并加载 `describe` 后使用页面 `title`，加载前暂用插件 `name`；清单 `icon` 声明 SVG 图标名，用于左侧插件页签、扩展标签与预留的输入工具栏图标槽。清单可选 `description`（最多 256 字符、不含控制字符）声明扩展页头部功能简述：扩展面板固定顶部显示小字「`name` · v`version`」、较大字号简述和分割线，简述优先取清单 `description`，为空且页面已加载时回退 `SerialPage.description`；未激活时同样显示插件头，分割线下方才显示激活提示卡片或页面卡片。
 
 ```json
 {
@@ -214,11 +214,21 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 | `title` | 可选，最多 64 字符，不含控制字符 |
 | `description` | 可选，最多 512 字符 |
 | `quick_actions` | 最多 16 项；`id` 唯一且符合标识规则；`label` 非空且最多 64 字符；可选 `icon` 使用小写 ASCII 内置图标名；`description` 最多 256 字符（描述元数据，当前快捷按钮渲染图标与 `label`）；可选静态 `confirm`（非空且最多 256 字符）；快捷指令无输入字段，不调用 `preview` |
-| `requests` | 最多 12 项；`id` 唯一；`label` 非空且最多 64 字符；`description` 最多 512 字符；`submit_label` 最多 64 字符；可选 `confirm`；`preview`（默认 `false`）表示是否实时请求帧预览，仅当扩展声明 `preview` 命令且扩展已激活时生效；`fields` 最多 16 项 |
-| `requests[].fields[].kind` | `text`、`number`、`hex`、`bytes`、`select`、`checkbox`、`switch` |
-| 字段约束 | `id` 在同一请求内唯一且符合标识规则；`label` 非空且最多 64 字符；`default`/`placeholder` 分别最多 512/256 字符；`select` 需 1–32 个唯一值选项；`number` 可选 `min`/`max`（`min <= max`）与 `step`（>= 1）；`checkbox`/`switch` 默认值只能是 `true`/`false`；`visible_when` 最多 4 条 `{ "field": "...", "equals": "..." }` 条件，引用同一请求中排在更早位置的字段（`equals` 最多 256 字符），只有全部条件相等时该字段才可见并被宿主提交 |
+| `requests` | 最多 20 项；`id` 唯一；可选 `card`（非空且最多 32 字符的卡片分组标题）；`label` 非空且最多 64 字符；`description` 最多 512 字符；`submit_label` 最多 64 字符；可选 `confirm`；`preview`（默认 `false`）表示是否实时请求帧预览，仅当扩展声明 `preview` 命令且扩展已激活时生效；`fields` 最多 16 项；`actions` 与表格/行动作合计最多 64 项（ID 在整个请求内唯一，见下）；可选 `table` 嵌套列表卡片 |
+| `requests[].actions[]` | 整个请求（含 `table.actions` 与所有行 `actions`）合计最多 64 项且 `id` 唯一；`label` 非空且最多 64 字符；可选 `icon`（小写 ASCII 内置图标名）；`icon_only`（默认 `false`，需要同时声明 `icon`）仅渲染方形图标按钮，文字 `label` 作为悬停提示；`selected`（默认 `false`）高亮当前项；`primary`（默认 `false`）在底部动作区使用与主提交按钮一致的主按钮样式（绿色高亮、30 逻辑像素高度，`icon_only` 时忽略）；`header: true`（默认 `false`）把动作放在主卡片标题行右侧（不能同时设置 `row`）；可选 `row`（非空且最多 32 字符）把动作归入字段上方的行分组，`trailing: true`（默认 `false`）固定在该行最右侧；可选 `dialog` 引用 `dialogs` 中声明的对话框 ID；`reload`（默认 `true`）控制观察型扩展成功后是否静默原地刷新页面数据（原地替换页面描述，不显示整页加载态，保留输入草稿与最近回执，并通过按插件保存的 GPUI `ScrollHandle` 保持滚动偏移不跳回顶部）；表格行级动作可在结果中返回 `table_updates`（行置灰/单元格/行动作 `selected`），配合 `reload: false` 可省略整页 `describe` 只更新图标与行状态；可选静态 `confirm`（非空且最多 256 字符） |
+| `requests[].table` | 可选嵌套列表卡片：`title`/`empty` 最多 64/256 字符；`columns` 1–6 项，每项 `id` 唯一、`label` 非空且最多 32 字符、可选 `width`（24–512 逻辑像素，缺省弹性）、`mono`；`rows` 最多 64 项，`id` 唯一、`cells` 数量必须等于列数且每格最多 512 字符、`disabled` 置灰该行、`actions` 为该行操作；`table.actions` 为嵌套卡片标题行右侧动作（如新增）。表格动作与行动作禁止 `row`/`trailing`/`header`，其余字段与请求动作相同 |
+| `dialogs` | 最多 16 项，与 `requests` 共用 ID 唯一空间；模态对话框模板，字段同请求模板（`id`/`label`/`description`/`submit_label`/`fields`），但不得声明 `card`、`preview: true`、`confirm`、`actions` 或 `table` |
+| `requests[].fields[].kind` | `text`、`number`、`hex`、`bytes`、`select`、`checkbox`、`switch`、`file`、`folder` |
+| 字段约束 | `id` 在同一请求（或对话框）内唯一且符合标识规则；`label` 非空且最多 64 字符；`default`/`placeholder` 分别最多 512/256 字符；`select` 需 1–32 个唯一值选项；`number` 可选 `min`/`max`（`min <= max`）与 `step`（`>= 1`）；`checkbox`/`switch` 默认值只能是 `true`/`false`；`text`/`hex`/`bytes`/`file`/`folder` 不得声明 `options`、`min`、`max`、`step`；`visible_when` 最多 4 条 `{ "field": "...", "equals": "..." }` 条件，引用同一请求中排在更早位置的字段（`equals` 最多 256 字符），只有全部条件相等时该字段才可见并被宿主提交 |
 
 页面允许 `quick_actions` 与 `requests` 同时为空，但此时 `description` 不能为空。
+
+请求模板可声明 `card` 作为卡片分组标题：具有相同 `card` 的请求模板被归入同一张卡片，在卡片内部以标签页切换当前模板；不同 `card` 按首次声明顺序渲染为多张并列卡片。未声明 `card` 的请求保持原有单卡片标签页布局，因此旧插件无需修改。页面 `description` 不再在卡片列表顶部重复渲染，而在清单未提供 `description` 且页面已加载时作为扩展面板插件头简述的回退来源；观察型扩展的观察面板（最后一张信息卡）渲染在页面表单卡片之后。
+
+- **请求动作（`requests[].actions`）**：平铺按钮形式的轻量管理/选择操作。`header: true` 的动作显示在卡片第一行右侧（与卡片标题同一行，例如导入/导出/新建），必须带图标与文字；声明 `row` 的动作按 `row` 值分组，每组渲染为一行并位于字段上方：行内非 `trailing` 动作从左排列并自动换行，`trailing: true` 的动作固定在行最右侧（该行只有右侧动作时整体靠右）。未声明 `row` 的动作渲染在表单底部、主提交按钮之前。`selected` 用于高亮当前方案/规则等当前项，`icon` 使用内置 SVG 图标名；点击动作不等待预览，带 `dialog` 时打开模态对话框，否则按静态 `confirm` 确认后直接执行，执行输入带 `action` 字段。`fields` 为空且 `submit_label` 为空时宿主不渲染主提交按钮（适合只包含行内动作的管理卡片），存在动作时也不再显示“该请求没有输入参数”提示。
+- **嵌套列表（`requests[].table`）**：请求卡片内部使用另一张带背景色的嵌套卡片统一展示列表内容。嵌套卡片标题行左侧为 `title`、右侧为 `table.actions`（如新增）；下方为列头与单行数据行：固定宽度列（`width`）与弹性列（缺省宽度）按行排列，每行右侧预留该行 `actions` 的固定图标位。所有列单元格单行显示，空间不足时自动截断并显示省略号（`…`）；面板拉宽后可显示更多内容，空间足够时显示完整文字。`disabled: true` 的行文字置灰；`icon_only: true` 的动作用于紧凑图标按钮（配合悬停提示），例如行尾的启用/编辑/删除。点击标题行动作或行动作发送与请求动作相同的 `SerialExtensionInput`（`id` = 请求模板 ID，`action` = 动作 ID）；`dialog` 动作打开模态对话框，编辑等临时输入应通过弹窗完成而不是内嵌表单。
+- **模态对话框（`dialogs`）**：用于新建方案、导入文件、新增规则等需要临时输入的场景。宿主在当前扩展面板内以遮罩居中的模态卡片显示字段、执行状态与错误；字段支持与请求模板相同的控件及条件显示。点击引用该对话框的动作时打开；对话框提交时宿主发送 `SerialExtensionInput`（`id` 为对话框 ID、省略 `action`）。成功后关闭对话框并刷新观察型扩展页面；失败时保留对话框、输入与错误提示供修正重试；执行中可取消运行，空闲时可取消关闭对话框。
+- **文件与文件夹字段**：`kind` 为 `file` / `folder` 时，宿主显示当前路径与系统原生选择器按钮（「选择文件」/「选择文件夹」），选择结果写入字段值，供导入方案等操作使用。
 
 ### 参数校验与帧预览（`preview`，离线）
 
@@ -228,7 +238,13 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 {"version":1,"kind":"request","id":"modbus","values":{"mode":"xmbus","address":"00000001","function":"03","start":"0000","reg_read_count":"1"}}
 ```
 
-- `kind` 为 `quick`（快捷动作）或 `request`（请求模板）；`id` 为对应动作/模板 ID；`values` 是字段 ID 到字符串值的映射（最多 16 项、值最多 512 字符）。宿主只提交当前可见字段的当前值，布尔字段以 `"true"`/`"false"` 字符串表示。当前宿主界面只为请求模板调用 `preview`；`kind: "quick"` 保留在输入与执行契约中，供协议测试或自定义客户端使用。
+点击请求动作时，输入携带 `action`（动作 ID）；对话框提交时 `id` 为对话框 ID 且省略 `action`：
+
+```json
+{"version":1,"kind":"request","id":"scheme_panel","action":"export_scheme","values":{"pattern":"...","speech":"..."}}
+```
+
+- `kind` 为 `quick`（快捷动作）或 `request`（请求模板）；`id` 为快捷动作 ID、请求模板 ID 或模态对话框 ID；`action` 仅在点击请求动作时出现（普通模板提交与对话框提交省略）；`values` 是字段 ID 到字符串值的映射（最多 16 项、值最多 512 字符）。宿主只提交当前可见字段的当前值，布尔字段以 `"true"`/`"false"` 字符串表示。当前宿主界面只为请求模板调用 `preview`（不带 `action`，也不为对话框调用）；`kind: "quick"` 保留在输入与执行契约中，供协议测试或自定义客户端使用。
 - 成功结果 `result.output` 为 `SerialPreviewResult` JSON 字符串：
 
 ```json
@@ -250,7 +266,7 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 
 ### 执行（`execute`，共享串口事务）
 
-`observe: true` 时，配置操作可在激活后离线执行，表单提交成功后重新调用 `describe`。其余扩展的 `execute` 复用共享 FIFO 串口事务队列，输入与 `preview` 相同。宿主检查插件已启用、扩展已由用户激活、当前端口已连接、调用代次匹配、队列空闲且输入有效。成功时 `result.output` 为 `SerialExecuteResult` JSON 字符串；业务失败使用普通 `error`，显示在扩展结果区且不影响其他插件：
+`observe: true` 时，配置操作可在激活后离线执行；普通表单提交、模态对话框提交以及 `reload` 为 `true` 的动作成功后重新调用 `describe` 并在后台静默原地刷新页面数据（原地替换页面描述，不切换到整页加载卡片，保留输入草稿、最近回执与滚动位置；每个扩展的滚动容器通过按插件保存的 GPUI `ScrollHandle` 保持偏移不跳回顶部），`reload: false` 的动作保留当前页面并展示结果。返回的 `table_updates` 会在本次结果展示前先应用到缓存页面，使启用/禁用等行级动作只更新对应行的单元格、置灰和图标选中态，无需重新调用 `describe`。执行期间宿主保留上一结果卡并在卡片标题行内显示执行/取消状态，避免额外卡片造成内容高度瞬时收缩而夹紧滚动偏移。其余扩展的 `execute` 复用共享 FIFO 串口事务队列，输入与 `preview` 相同。
 
 ```json
 {
@@ -268,14 +284,18 @@ RustCOM 宿主与插件之间使用 UTF-8 JSON Lines：每条消息一行 JSON�
 | `title` / `summary` | 可选，分别最多 128 / 512 字符，不含控制字符 |
 | `fields` | 最多 32 项，`name` 非空且最多 64 字符，`value` 最多 512 字符 |
 | `logs` | 最多 32 行，每行最多 512 字符 |
+| `table_updates` | 可选，最多 64 项；每项 `request`/`row` 为合法标识且匹配已渲染的请求模板与表格行，可选 `disabled`、`cells`（最多 6 项、每项最多 512 字符）与 `actions`（最多 64 项 `{ id, selected }`） |
+
+可选 `table_updates` 示例：`{"request":"scheme_panel","row":"rule_0","disabled":false,"cells":["1","网络正常"],"actions":[{"id":"toggle_0","selected":true}]}`。`cells` 省略表示不改单元格，非空时长度必须等于目标行当前列数；`disabled` 省略表示不改行置灰；`actions` 更新对应行操作按钮的 `selected` 高亮。
 
 上述字段可全为空。执行期间宿主占用共享串口事务队列；断线、取消、取消激活或插件退出都会终止并释放队列。结果解析或校验失败作为扩展执行错误显示。
 
 ### 扩展栏交互与授权
 
-- 串口页右侧「扩展」栏以浏览器式横向标签页列出当前端口可见的已启用插件扩展，可同时存在多个插件；每个标签较高以容纳更大的扩展图标，图标本身即激活开关（灰为未激活、绿为已激活），激活后整个标签切换为绿色背景；点击名称切换当前查看的页面，激活标签右侧独立颜色的 `×` 用于取消激活（未激活时为灰色且不可点击）——激活与关闭只由标签控制。收起/展开整个扩展栏直接点击右侧「扩展」图标，不再显示顶部「扩展 / 收起」标题行，也不显示额外插件标题栏或激活卡片。无论是否激活，宿主都会调用离线 `describe` 并完整渲染扩展页面；未激活时页面照常展示，但所有输入控件、快捷指令、预览生成与提交执行均禁用，并在页面顶部提示点击标签上的扩展图标激活。激活状态下切换标签或收起扩展栏会保留各标签的输入草稿、预览与结果；取消激活会立即撤销授权、取消进行中的任务，并清除该插件的交互状态（页面随后以未激活禁用态重新展示）与解码结果。识别（`detection`）只会展开扩展栏并提示命中的标签，不会自动激活。
-- 快捷动作：无输入字段，不调用 `preview`。页面声明静态 `confirm` 时点击先确认，否则直接执行。请求模板：当扩展声明 `preview` 且模板 `preview: true` 时，字段变化触发防抖预览；仅当扩展已激活、预览 `valid: true` 且没有进行中预览/待处理修改时才能提交；动态 `preview.confirm` 优先于模板静态 `confirm`。未启用预览的模板使用静态确认或直接执行。等待执行时可取消；失败或超时显示错误并保留草稿与已有预览供重试；修改参数会清除旧预览并重新生成。
-- 扩展区由 RustCOM 核心布局和渲染，插件不注入任意 GPUI 控件或窗口，也不改动串口日志主体或添加浮动覆盖层。
+- 串口页右侧「扩展」栏以浏览器式横向标签页列出当前端口可见的已启用插件扩展，标签顶部为直角，底部分割线绘制在标签后方，当前标签覆盖分割线并与下方内容区连为一体；可同时存在多个插件；每个标签较高以容纳更大的扩展图标，图标本身即激活开关（灰为未激活、绿为已激活），激活后整个标签切换为绿色背景；点击名称切换当前查看的页面——激活与取消激活都只通过点击扩展图标切换，标签不再显示单独的 `×` 关闭按钮。收起/展开整个扩展栏直接点击右侧「扩展」图标，不再显示顶部「扩展 / 收起」标题行。扩展面板顶部固定显示插件头：11px 小字「`name` · v`version`」、12px 常规字重功能简述与 1px 分割线；简述优先取清单 `description`，为空且页面已加载时回退 `SerialPage.description`。插件未激活时同样显示插件头，分割线下方只显示一张统一卡片（标题「插件未激活」，提示「点击图标激活」），不调用 `describe`、不启动插件进程；用户点击标签图标激活后才调用离线 `describe`，加载时在分割线下方显示「正在加载扩展页面…」卡片，返回后正常渲染页面。激活状态下切换标签或收起扩展栏会保留各标签的输入草稿、预览与结果；取消激活会立即撤销授权、取消进行中的任务，并清除该插件的交互状态（随后回到统一的激活提示卡片）与解码结果。识别（`detection`）只会展开扩展栏并提示命中的标签，不会自动激活。
+- 快捷动作：无输入字段，不调用 `preview`。页面声明静态 `confirm` 时点击先弹出模态确认弹窗，否则直接执行。请求模板：当扩展声明 `preview` 且模板 `preview: true` 时，字段变化触发防抖预览；仅当扩展已激活、预览 `valid: true` 且没有进行中预览/待处理修改时才能提交；动态 `preview.confirm` 优先于模板静态 `confirm`。未启用预览的模板使用静态模态确认弹窗或直接执行。等待执行时可取消；失败或超时显示错误并保留草稿与已有预览供重试；修改参数会清除旧预览并重新生成。
+- 请求动作、嵌套列表与模态对话框：`header` 动作显示在卡片标题行右侧；带 `row` 的动作按行分组渲染在字段上方（非 `trailing` 靠左并换行，`trailing` 固定在右侧），无 `row` 的动作渲染在底部主提交按钮前，其中 `primary: true` 的动作与主提交按钮采用相同的绿色主按钮样式和 30 逻辑像素高度；`table` 在卡片内部渲染带背景色的嵌套列表卡片（列头、行单元格与行尾动作按钮，行动作支持启用高亮 `selected`、`confirm` 与 `dialog`；行动作可返回 `table_updates` 并设 `reload: false` 只更新本行状态）。点击任一动作发送带 `action` 的 `SerialExtensionInput`。动作带 `dialog` 时改为打开页面声明的模态对话框且不立即执行；带静态 `confirm` 时先弹出模态确认弹窗（遮罩居中卡片），不在滚动内容底部插入确认卡。对话框提交发送 `id = 对话框 ID` 且无 `action` 的输入，成功后关闭对话框并按需静默原地刷新页面数据（保留各扩展滚动偏移），失败保留输入与错误；字段 `file` / `folder` 使用系统路径选择器。
+- 扩展区由 RustCOM 核心布局和渲染，插件不注入任意 GPUI 控件或窗口，也不改动串口日志主体；模态对话框由宿主在扩展面板内绘制遮罩与卡片，不存在插件自定义浮层。
 - `detection` 仅使用串口页当前连接已经收到的 RX 与端口枚举中的 USB VID/PID。RX 文本用 ANSI/UTF-8 增量解码并在 16 KiB 滚动尾窗中匹配正则，`rx_hex_patterns` 直接对原始 RX 字节的 4 KiB 滚动尾窗做字节串匹配，USB 条件直接匹配枚举结果。连接代次或端口变化、断开、插件禁用/移除/更新时清除识别状态。插件固定到其他端口时不显示在当前串口页的扩展列表中。
 
 ### 串口日志按需解析（`decode` v2）
