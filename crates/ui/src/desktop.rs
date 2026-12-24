@@ -128,6 +128,7 @@ impl Desktop {
             editor: rule_editor::RuleEditor::new(window, cx),
             page: Page::Terminal,
             inspector: inspector::Inspector::new(window, cx),
+            nav_hidden: false,
             plugins: plugins::PluginPage::new(window, cx),
             device: Default::default(),
             updates,

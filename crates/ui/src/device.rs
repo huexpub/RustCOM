@@ -4,7 +4,7 @@ use super::*;
 use rustcom_analysis::device::{TextMatcher, Watcher};
 use rustcom_plugin_host::Plugin;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Association {
     pub(super) plugin: String,
     pub(super) title: String,

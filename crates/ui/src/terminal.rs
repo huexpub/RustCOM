@@ -423,104 +423,261 @@ impl Desktop {
         Vec::new()
     }
 
+    fn receive_tool_button(
+        cx: &Context<Self>,
+        id: &'static str,
+        icon_name: &'static str,
+        label: impl Into<SharedString>,
+        bg: Option<u32>,
+        fg: u32,
+        hover_bg: u32,
+        hover_fg: u32,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let mut base = row()
+            .id(id)
+            .h(px(26.))
+            .px(px(8.))
+            .gap(px(4.))
+            .rounded_md()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(rgb(fg))
+            .whitespace_nowrap()
+            .child(icon(icon_name).size(px(13.)).text_color(rgb(fg)))
+            .child(label.into())
+            .hover(move |d| d.bg(rgb(hover_bg)).text_color(rgb(hover_fg)))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                action(s, w, cx);
+                cx.notify();
+            }));
+        if let Some(bg) = bg {
+            base = base.bg(rgb(bg));
+        }
+        base
+    }
+
     pub(super) fn terminal(&self, window: &Window, cx: &Context<Self>) -> Div {
         let live = !self.archive.replaying();
         let record = self.record_enabled();
+        let mode_segment = row()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                row()
+                    .id("text")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(if !self.binary {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .bg(rgb(if !self.binary { 0x2b4028 } else { PANEL }))
+                    .text_color(rgb(if !self.binary { GREEN } else { DIM }))
+                    .when(self.binary, |d| {
+                        d.hover(|h| h.bg(rgb(0x222832)).text_color(rgb(TEXT)))
+                    })
+                    .child(
+                        icon("type")
+                            .size(px(13.))
+                            .text_color(rgb(if !self.binary { GREEN } else { DIM })),
+                    )
+                    .child("文本")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.binary = false;
+                        if s.follow {
+                            s.text_scroll().scroll_to_end();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                row()
+                    .id("hex")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(if self.binary {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .bg(rgb(if self.binary { 0x2b4028 } else { PANEL }))
+                    .text_color(rgb(if self.binary { GREEN } else { DIM }))
+                    .when(!self.binary, |d| {
+                        d.hover(|h| h.bg(rgb(0x222832)).text_color(rgb(TEXT)))
+                    })
+                    .child(
+                        icon("binary")
+                            .size(px(13.))
+                            .text_color(rgb(if self.binary { GREEN } else { DIM })),
+                    )
+                    .child("HEX")
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.binary = true;
+                        if s.follow {
+                            s.hex_scroll.scroll_to_end();
+                        }
+                        cx.notify();
+                    })),
+            );
         let controls = row()
             .flex_wrap()
-            .gap_1()
-            .p_3()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py(px(6.))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(Self::button(
-                cx,
-                "text",
-                "文本",
-                !self.binary,
-                |s, _, _| {
-                    s.binary = false;
-
-                    if s.follow {
-                        s.text_scroll().scroll_to_end();
-                    }
-                },
-            ))
-            .child(Self::button(cx, "hex", "HEX", self.binary, |s, _, _| {
-                s.binary = true;
-
-                if s.follow {
-                    s.hex_scroll.scroll_to_end()
-                }
-            }))
+            .child(mode_segment)
             .when(live, |d| {
-                d.child(Self::button(cx, "record", "记录", record, |s, _, _| {
-                    s.toggle_recording()
-                }))
+                d.child(
+                    row()
+                        .id("record")
+                        .h(px(26.))
+                        .px(px(9.))
+                        .gap(px(5.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .border_1()
+                        .border_color(rgb(if record { 0xef4444 } else { LINE }))
+                        .bg(rgb(if record { 0x3b1f22 } else { BG }))
+                        .text_color(rgb(if record { 0xff938b } else { DIM }))
+                        .hover(move |h| {
+                            h.bg(rgb(if record { 0x4c2529 } else { 0x222832 }))
+                                .text_color(rgb(if record { 0xff938b } else { TEXT }))
+                        })
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(rgb(if record { 0xef4444 } else { 0x667382 })),
+                        )
+                        .child("记录")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.toggle_recording();
+                            cx.notify();
+                        })),
+                )
             })
-            .child(muted(if self.idle_ms == 0 {
-                "按读取分块".to_string()
-            } else {
-                format!("空闲 {} ms", self.idle_ms)
-            }))
+            .child(
+                row()
+                    .h(px(22.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .rounded_full()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(icon("clock").size(px(11.)).text_color(rgb(DIM)))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(DIM))
+                            .whitespace_nowrap()
+                            .child(if self.idle_ms == 0 {
+                                "按读取分块".to_string()
+                            } else {
+                                format!("空闲 {} ms", self.idle_ms)
+                            }),
+                    ),
+            )
             .child(div().flex_1())
             .when(live, |d| {
-                d.child(Self::button(
+                d.child(Self::receive_tool_button(
                     cx,
                     "follow",
-                        "跟随",
-                        self.follow,
-                        |s, _, _| {
-                            s.follow = !s.follow;
-                            if s.follow {
-                                if s.binary {
-                                    s.hex_scroll.scroll_to_end();
-                                } else {
-                                    s.text_scroll().scroll_to_end();
-                                }
+                    "arrow-down-to-line",
+                    "跟随",
+                    self.follow.then_some(0x2b4028),
+                    if self.follow { GREEN } else { DIM },
+                    if self.follow { 0x34472e } else { 0x222832 },
+                    if self.follow { GREEN } else { TEXT },
+                    |s, _, _| {
+                        s.follow = !s.follow;
+                        if s.follow {
+                            if s.binary {
+                                s.hex_scroll.scroll_to_end();
+                            } else {
+                                s.text_scroll().scroll_to_end();
                             }
-                        },
-                    ))
-                    .child(Self::button(
-                        cx,
-                        "pause",
-                        if self.paused {
-                            "继续显示"
-                        } else {
-                            "暂停显示"
-                        },
-                        self.paused,
-                        |s, _, cx| {
-                            s.paused = !s.paused;
-                            s.tick(cx)
-                        },
-                    ))
+                        }
+                    },
+                ))
+                .child(Self::receive_tool_button(
+                    cx,
+                    "pause",
+                    if self.paused { "play" } else { "pause" },
+                    if self.paused {
+                        "继续显示"
+                    } else {
+                        "暂停显示"
+                    },
+                    self.paused.then_some(0x382e21),
+                    if self.paused { 0xffcf89 } else { TEXT },
+                    if self.paused { 0x493b22 } else { 0x222832 },
+                    if self.paused { 0xffcf89 } else { TEXT },
+                    |s, _, cx| {
+                        s.paused = !s.paused;
+                        s.tick(cx)
+                    },
+                ))
+                .child(toolbar_separator())
             })
-            .child(Self::button(
+            .child(Self::receive_tool_button(
                 cx,
                 "export",
-                "导出 ▾",
-                self.export_menu,
+                "download",
+                "导出",
+                self.export_menu.then_some(0x25313a),
+                if self.export_menu { BLUE } else { TEXT },
+                0x222832,
+                if self.export_menu { BLUE } else { TEXT },
                 |s, _, _| s.export_menu = !s.export_menu,
             ))
             .when(live, |d| {
-                d.child(Self::button(cx, "clear", "清屏", false, |s, _, _| {
-                    s.clear_log();
-                    s.skipped = 0;
-                    if let Some(next) = s
-                        .terminal_session()
-                        .map(|session| session.read(u64::MAX).next)
-                    {
-                        s.cursor = next
-                    }
-                }))
+                d.child(Self::receive_tool_button(
+                    cx,
+                    "clear",
+                    "trash",
+                    "清屏",
+                    None,
+                    DIM,
+                    0x3b1f22,
+                    0xff938b,
+                    |s, _, _| {
+                        s.clear_log();
+                        s.skipped = 0;
+                        if let Some(next) = s
+                            .terminal_session()
+                            .map(|session| session.read(u64::MAX).next)
+                        {
+                            s.cursor = next
+                        }
+                    },
+                ))
             });
         let mut main = col()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .when(!live, |d| d.child(self.replay_controls(cx)))
-            .child(controls)
-            .when(self.export_menu, |d| d.child(self.export_choices(cx)));
+            .child(controls);
         if self.find.only && !self.binary {
             main = main.child(
                 row()
@@ -586,7 +743,7 @@ impl Desktop {
             main = main.child(area);
         }
         if !live {
-            return main;
+            return main.when(self.export_menu, |d| d.child(self.export_dialog(cx)));
         }
         let connected = self.status == Status::Connected && !self.closing;
         let rts_auto = connected && self.config.flow == FlowControl::Hardware;
@@ -811,6 +968,7 @@ impl Desktop {
                 .child(splitter)
                 .child(composer),
         )
+        .when(self.export_menu, |d| d.child(self.export_dialog(cx)))
     }
 }
 

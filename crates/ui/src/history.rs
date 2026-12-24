@@ -18,6 +18,10 @@ struct Replay {
     port: String,
     follow: bool,
     binary: bool,
+    time_mode: log_time::TimeMode,
+    idle_ms: u64,
+    highlight: rustcom_analysis::highlight::Settings,
+    meta: Option<capture::Meta>,
 }
 impl Archive {
     pub(super) fn live_binary(&self, current: bool) -> bool {
@@ -55,7 +59,14 @@ fn list_files(dir: &std::path::Path) -> io::Result<Vec<SessionFile>> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|s| s == "log") && entry.file_type()?.is_file() {
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case(capture::RCOMLOG_EXT)
+            })
+            && entry.file_type()?.is_file()
+        {
             let Ok(meta) = entry.metadata() else { continue };
             let port = capture::port(&path).unwrap_or_else(|_| "无法读取".into());
             files.push(SessionFile {
@@ -113,6 +124,48 @@ impl Desktop {
     }
     pub(super) fn replay_path(&self) -> Option<&PathBuf> {
         self.archive.replay.as_ref().map(|r| &r.path)
+    }
+    pub(super) fn import_log(&mut self, cx: &mut Context<Self>) {
+        let directory = self.recording.dir.clone().or_else(preferences::root);
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("导入 RustCOM 日志（.rcomlog / .log）".into()),
+        });
+        let _ = directory;
+        cx.spawn(async move |weak, cx| {
+            let selection = picker.await;
+            let _ = weak.update(cx, |s, cx| match selection {
+                Ok(Ok(Some(mut paths))) => {
+                    if let Some(path) = paths.pop() {
+                        let valid_ext = path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case(capture::RCOMLOG_EXT)
+                                    || ext.eq_ignore_ascii_case("log")
+                            });
+                        if !valid_ext {
+                            s.message = "请选择 .rcomlog 或 .log 日志文件".into();
+                        } else {
+                            s.request_page(path, vec![0], cx);
+                        }
+                        cx.notify();
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    s.message = format!("无法打开文件选择器 · {e}");
+                    cx.notify();
+                }
+                Err(_) => {
+                    s.message = "无法打开文件选择器".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     fn open_history_dir(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = &self.recording.dir else {
@@ -190,18 +243,42 @@ impl Desktop {
             port: self.inspector.port.clone(),
             follow: self.follow,
             binary: self.binary,
+            time_mode: self.time_mode,
+            idle_ms: self.idle_ms,
+            highlight: self.colors.settings.clone(),
+            meta: None,
         });
-        if replay.path != path {
+        let is_new_file = replay.path != path;
+        if is_new_file {
             // Keep offline bookmarks distinct from the live session's sequence numbers.
             self.archive.serial += 1;
             self.inspector.capture = u64::MAX - self.archive.serial;
+            replay.meta = chunk.meta.clone();
         }
         replay.path = path;
         replay.offsets = offsets;
         replay.next = chunk.next;
+        let apply_meta = is_new_file.then(|| chunk.meta.clone()).flatten();
+        let restore_defaults = if is_new_file && apply_meta.is_none() {
+            Some((replay.time_mode, replay.idle_ms, replay.highlight.clone()))
+        } else {
+            None
+        };
         self.inspector.port = chunk.port;
         self.follow = false;
         self.page = Page::Terminal;
+        if let Some(meta) = apply_meta {
+            self.binary = meta.binary;
+            self.time_mode = meta.time_mode;
+            self.idle_ms = meta.idle_ms;
+            if let Err(e) = self.preview_colors(meta.highlight) {
+                self.message = format!("快照高亮规则无效，已沿用当前配色 · {e}");
+            }
+        } else if let Some((time_mode, idle_ms, highlight)) = restore_defaults {
+            self.time_mode = time_mode;
+            self.idle_ms = idle_ms;
+            let _ = self.preview_colors(highlight);
+        }
         self.replace_view(chunk.events);
         if chunk.truncated {
             self.message = "日志末尾不完整，已显示完整记录".into();
@@ -234,6 +311,9 @@ impl Desktop {
             self.inspector.port = view.port;
             self.follow = view.follow;
             self.binary = view.binary;
+            self.time_mode = view.time_mode;
+            self.idle_ms = view.idle_ms;
+            let _ = self.preview_colors(view.highlight);
             self.replace_view(view.live);
         }
     }
@@ -243,41 +323,67 @@ impl Desktop {
         };
         let mut bar = row()
             .px_3()
-            .py_1()
+            .py(px(6.))
+            .gap_2()
             .flex_wrap()
-            .child(Self::button(
-                cx,
-                "return-live",
-                "返回实时",
-                true,
-                |s, _, _| s.return_live(),
-            ))
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                Self::button(cx, "return-live", "返回实时", true, |s, _, _| {
+                    s.return_live()
+                })
+                .h(px(26.))
+                .px(px(10.))
+                .text_size(px(12.)),
+            )
             .child(muted(format!(
-                "只读回放 · {} · {} · 第 {} 页",
+                "只读回放 · {} · {} · 第 {} 页{}",
                 self.inspector.port,
                 filename(&view.path),
-                view.offsets.len()
+                view.offsets.len(),
+                if view.meta.is_some() {
+                    " · 含着色快照"
+                } else {
+                    ""
+                }
             )));
+        if let Some(meta) = &view.meta {
+            for assoc in &meta.associations {
+                bar = bar.child(
+                    row()
+                        .h(px(20.))
+                        .px_2()
+                        .rounded_full()
+                        .bg(rgb(0x243222))
+                        .text_size(px(11.))
+                        .text_color(rgb(GREEN))
+                        .child(format!("已识别 · {}", assoc.title)),
+                );
+            }
+        }
         if self.archive.loading {
             return bar.child(muted("加载中…"));
         }
         if view.offsets.len() > 1 {
-            bar = bar.child(Self::button(
-                cx,
-                "prev-page",
-                "上一页",
-                false,
-                |s, _, cx| s.turn_page(false, cx),
-            ));
+            bar = bar.child(
+                Self::button(cx, "prev-page", "上一页", false, |s, _, cx| {
+                    s.turn_page(false, cx)
+                })
+                .h(px(26.))
+                .px(px(10.))
+                .text_size(px(12.)),
+            );
         }
         if view.next.is_some() {
-            bar = bar.child(Self::button(
-                cx,
-                "next-page",
-                "下一页",
-                false,
-                |s, _, cx| s.turn_page(true, cx),
-            ));
+            bar = bar.child(
+                Self::button(cx, "next-page", "下一页", false, |s, _, cx| {
+                    s.turn_page(true, cx)
+                })
+                .h(px(26.))
+                .px(px(10.))
+                .text_size(px(12.)),
+            );
         }
         bar
     }
@@ -317,6 +423,13 @@ impl Desktop {
                     )
                     .child(muted(format!("{} 条", files.len())))
                     .child(div().flex_1())
+                    .child(Self::button(
+                        cx,
+                        "import-history",
+                        "导入日志",
+                        false,
+                        |s, _, cx| s.import_log(cx),
+                    ))
                     .child(Self::button(
                         cx,
                         "open-history",

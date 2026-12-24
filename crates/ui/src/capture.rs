@@ -1,5 +1,6 @@
 //! Versioned JSON Lines. A terminating newline commits each record.
-use super::{Direction, Event, log_time, uart};
+use super::{Direction, Event, device, log_time, uart};
+use rustcom_analysis::highlight;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -12,12 +13,29 @@ use std::{
 };
 
 const LINE_LIMIT: usize = 64 * 1024;
+const HEADER_LIMIT: usize = 512 * 1024;
 const NAME_LIMIT: usize = 4096;
+pub(super) const RCOMLOG_EXT: &str = "rcomlog";
+
+/// Optional display, highlight and plugin-recognition snapshot saved in `.rcomlog`
+/// headers so re-importing reproduces the exact colors and detected devices.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub(super) struct Meta {
+    pub(super) binary: bool,
+    pub(super) time_mode: log_time::TimeMode,
+    pub(super) idle_ms: u64,
+    pub(super) highlight: highlight::Settings,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) associations: Vec<device::Association>,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Header {
     rustcom: u8,
     port: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta: Option<Meta>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -140,6 +158,7 @@ impl Writer {
             &Header {
                 rustcom: 1,
                 port: port.into(),
+                meta: None,
             },
         )?;
         out.write_all(b"\n")?;
@@ -222,38 +241,64 @@ impl Drop for Writer {
 
 pub(super) struct Chunk {
     pub(super) port: String,
+    pub(super) meta: Option<Meta>,
     pub(super) events: VecDeque<Event>,
     pub(super) next: Option<u64>,
     pub(super) truncated: bool,
 }
 
-fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<()> {
+fn read_line_bounded(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> io::Result<()> {
     line.clear();
-    if reader.take(LINE_LIMIT as u64 + 1).read_until(b'\n', line)? > LINE_LIMIT {
+    if reader.take(limit as u64 + 1).read_until(b'\n', line)? > limit {
         return Err(invalid("日志行过长"));
     }
     Ok(())
+}
+
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<()> {
+    read_line_bounded(reader, line, LINE_LIMIT)
 }
 
 fn parse<T: serde::de::DeserializeOwned>(line: &[u8]) -> io::Result<T> {
     serde_json::from_slice(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn header(reader: &mut impl BufRead) -> io::Result<(String, u64)> {
+fn header(reader: &mut impl BufRead) -> io::Result<(String, Option<Meta>, u64)> {
     let mut line = Vec::new();
-    read_line(reader, &mut line)?;
+    read_line_bounded(reader, &mut line, HEADER_LIMIT)?;
     let header: Header = parse(&line)?;
     if !line.ends_with(b"\n")
-        || header.rustcom != 1
+        || !matches!(header.rustcom, 1 | 2)
         || header.port.is_empty()
         || header.port.len() > NAME_LIMIT
     {
         return Err(invalid("无效的 RustCOM 日志头"));
     }
-    Ok((header.port, line.len() as u64))
+    Ok((header.port, header.meta, line.len() as u64))
 }
 pub(super) fn port(path: &Path) -> io::Result<String> {
     header(&mut BufReader::new(File::open(path)?)).map(|h| h.0)
+}
+pub(super) fn write_header(w: &mut impl Write, port: &str, meta: &Meta) -> io::Result<()> {
+    if port.is_empty() || port.len() > NAME_LIMIT {
+        return Err(invalid("无效的日志端口名"));
+    }
+    let header = Header {
+        rustcom: 2,
+        port: port.into(),
+        meta: Some(meta.clone()),
+    };
+    let encoded = serde_json::to_vec(&header).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if encoded.len() + 1 > HEADER_LIMIT {
+        return Err(invalid("日志头快照过大"));
+    }
+    w.write_all(&encoded)?;
+    w.write_all(b"\n")
+}
+pub(super) fn write_record(w: &mut impl Write, event: &Event) -> io::Result<()> {
+    let record = Record::from_event(event.clone())?;
+    serde_json::to_writer(&mut *w, &record)?;
+    w.write_all(b"\n")
 }
 fn decode(line: &[u8], previous: Option<u64>) -> io::Result<Event> {
     let event = parse::<Record>(line)?.into_event()?;
@@ -288,7 +333,7 @@ pub(super) fn visit(
 }
 pub(super) fn load(path: &Path, offset: u64) -> io::Result<Chunk> {
     let mut reader = BufReader::new(File::open(path)?);
-    let (port, start) = header(&mut reader)?;
+    let (port, meta, start) = header(&mut reader)?;
     let mut line = Vec::new();
     if offset != 0 {
         if offset < start || offset > reader.get_ref().metadata()?.len() {
@@ -298,6 +343,7 @@ pub(super) fn load(path: &Path, offset: u64) -> io::Result<Chunk> {
     }
     let mut chunk = Chunk {
         port,
+        meta,
         events: VecDeque::new(),
         next: None,
         truncated: false,

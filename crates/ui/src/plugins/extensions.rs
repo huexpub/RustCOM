@@ -1650,7 +1650,7 @@ impl Desktop {
             let tab_bg = if active && is_selected {
                 0x34472e
             } else if active {
-                0x243222
+                0x1b2619
             } else if is_selected {
                 0x25313a
             } else {
@@ -1658,20 +1658,44 @@ impl Desktop {
             };
             let mut tab = row()
                 .id(SharedString::from(format!("extension-tab-{}", plugin.id)))
+                .relative()
                 .h(px(34.))
                 .flex_shrink_0()
                 .items_center()
                 .gap_0p5()
                 .pl(px(3.))
                 .pr(px(8.));
-            if active && is_selected {
-                tab = tab.bg(rgb(tab_bg));
+            if is_selected {
+                // Selected tab keeps a clear border + top accent and covers the
+                // bottom divider so it visually fuses with the content below.
+                tab = tab
+                    .bg(rgb(tab_bg))
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(rgb(if active { GREEN } else { BLUE })),
+                    );
             } else if active {
-                tab = tab.bg(rgb(tab_bg)).hover(|d| d.bg(rgb(0x34472e)));
-            } else if is_selected {
-                tab = tab.bg(rgb(tab_bg));
+                // Unselected active tabs stay muted above the bottom divider and
+                // use a distinct hover tint so they never merge into the active
+                // selected tab.
+                tab = tab
+                    .bg(rgb(tab_bg))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .hover(|d| d.bg(rgb(0x2e3947)));
             } else {
-                tab = tab.hover(|d| d.bg(rgb(0x222832)));
+                tab = tab
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .hover(|d| d.bg(rgb(0x222832)));
             }
             strip = strip.child(
                 tab.child(icon)

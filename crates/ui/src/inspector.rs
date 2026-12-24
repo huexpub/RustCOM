@@ -1009,19 +1009,25 @@ impl Desktop {
                         .rounded_md()
                         .border_1()
                         .border_color(rgb(LINE))
-                        .bg(rgb(0x25313a))
+                        .bg(rgb(0x222832))
                         .max_w(if native_plugin {
                             pane_width.min(limit) - px(16.)
                         } else {
-                            px(320.)
+                            px(360.)
                         })
-                        .px_3()
-                        .py_2()
-                        .child(icon("bell").text_color(rgb(BLUE)).flex_shrink_0())
+                        .gap(px(6.))
+                        .pl(px(10.))
+                        .pr(px(6.))
+                        .py(px(6.))
+                        .child(icon("bell").size(px(14.)).text_color(rgb(BLUE)).flex_shrink_0())
                         .child(
                             div()
                                 .id("view-notice-bubble")
+                                .flex_1()
                                 .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT))
                                 .cursor_pointer()
                                 .child(text)
                                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -1030,14 +1036,21 @@ impl Desktop {
                                     cx.notify();
                                 })),
                         )
-                        .child(Self::segment(
-                            cx,
-                            "dismiss",
-                            "×",
-                            false,
-                            true,
-                            |s, _, _| s.inspector.notices.bubble = None,
-                        )),
+                        .child(
+                            row()
+                                .id("dismiss")
+                                .size(px(20.))
+                                .flex_shrink_0()
+                                .rounded_sm()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgb(LINE)))
+                                .child(icon("x").size(px(12.)).text_color(rgb(DIM)))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.inspector.notices.bubble = None;
+                                    cx.notify();
+                                })),
+                        ),
                 );
             }
         }

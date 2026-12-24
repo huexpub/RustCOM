@@ -47,6 +47,78 @@ impl Desktop {
                     .child(options)
             }
         };
+        let in_serial = !matches!(
+            self.settings_tab,
+            SettingsTab::Appearance | SettingsTab::Updates
+        );
+        let categories = [
+            ("settings-serial-category", "串口设置", in_serial, SettingsTab::Filter),
+            (
+                "settings-appearance",
+                "外观",
+                self.settings_tab == SettingsTab::Appearance,
+                SettingsTab::Appearance,
+            ),
+            (
+                "settings-updates",
+                "更新中心",
+                self.settings_tab == SettingsTab::Updates,
+                SettingsTab::Updates,
+            ),
+        ];
+        let mut primary_bar = div()
+            .relative()
+            .flex()
+            .items_end()
+            .w_full()
+            .gap_6()
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(rgb(LINE)),
+            );
+        for (id, label, selected, target) in categories {
+            primary_bar = primary_bar.child(
+                div()
+                    .id(id)
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .pb(px(10.))
+                    .pt(px(2.))
+                    .px(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(14.))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if selected { TEXT } else { DIM }))
+                    .when(!selected, |d| d.hover(|h| h.text_color(rgb(TEXT))))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.settings_tab = target;
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .when(selected, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(rgb(GREEN)),
+                        )
+                    }),
+            );
+        }
         col()
             .flex_1()
             .min_w_0()
@@ -60,69 +132,51 @@ impl Desktop {
             )
             .child(
                 col()
-                    .gap_2()
-                    .child(
-                        row()
-                            .gap_1()
-                            .child(
-                                Self::button(
-                                    cx,
-                                    "settings-serial-category",
-                                    "串口设置",
-                                    !matches!(
-                                        self.settings_tab,
-                                        SettingsTab::Appearance | SettingsTab::Updates
-                                    ),
-                                    |s, _, _| s.settings_tab = SettingsTab::Filter,
-                                )
-                                .h(px(34.))
-                                .px_6(),
-                            )
-                            .child(
-                                Self::button(
-                                    cx,
-                                    "settings-appearance",
-                                    "外观",
-                                    self.settings_tab == SettingsTab::Appearance,
-                                    |s, _, _| s.settings_tab = SettingsTab::Appearance,
-                                )
-                                .h(px(34.))
-                                .px_6(),
-                            )
-                            .child(
-                                Self::button(
-                                    cx,
-                                    "settings-updates",
-                                    "更新中心",
-                                    self.settings_tab == SettingsTab::Updates,
-                                    |s, _, _| s.settings_tab = SettingsTab::Updates,
-                                )
-                                .h(px(34.))
-                                .px_6(),
-                            ),
-                    )
-                    .when(
-                        !matches!(
-                            self.settings_tab,
-                            SettingsTab::Appearance | SettingsTab::Updates
-                        ),
-                        |d| {
-                            d.child(row().pl(px(16.)).gap_1().children(
-                                tabs.into_iter().enumerate().map(|(i, (tab, label))| {
-                                    Self::button(
-                                        cx,
-                                        ("settings-tab", i),
-                                        label,
-                                        self.settings_tab == tab,
-                                        move |s, _, _| s.settings_tab = tab,
-                                    )
-                                    .h(px(32.))
-                                    .px_5()
-                                }),
-                            ))
-                        },
-                    )
-                    .child(div().w_full().h(px(1.)).bg(rgb(LINE))),
+                    .gap_3()
+                    .child(primary_bar)
+                    .when(in_serial, |d| {
+                        d.child(
+                            row()
+                                .self_start()
+                                .items_center()
+                                .gap(px(2.))
+                                .p(px(3.))
+                                .rounded_md()
+                                .bg(rgb(PANEL))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .children(tabs.into_iter().enumerate().map(
+                                    |(i, (tab, label))| {
+                                        let active = self.settings_tab == tab;
+                                        row()
+                                            .id(("settings-tab", i))
+                                            .h(px(28.))
+                                            .px_4()
+                                            .rounded_sm()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.))
+                                            .font_weight(if active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(rgb(if active { 0x2b4028 } else { PANEL }))
+                                            .text_color(rgb(if active { GREEN } else { DIM }))
+                                            .when(!active, |item| {
+                                                item.hover(|h| {
+                                                    h.bg(rgb(0x222832)).text_color(rgb(TEXT))
+                                                })
+                                            })
+                                            .on_click(cx.listener(move |s, _, _, cx| {
+                                                s.settings_tab = tab;
+                                                cx.notify();
+                                            }))
+                                            .child(label)
+                                    },
+                                )),
+                        )
+                    }),
             )
             .child(pane)
     }

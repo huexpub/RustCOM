@@ -56,6 +56,7 @@ const TX_MIN_HEIGHT: f32 = 118.;
 const TX_MAX_HEIGHT: f32 = 1200.;
 const TX_MAX_VIEWPORT_FRACTION: f32 = 0.62;
 const EXCLUDE_BLUETOOTH: &str = "蓝牙|Bluetooth|BTHENUM";
+actions!(rustcom, [ToggleNav, ToggleRightRail]);
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Page {
     Terminal,
@@ -119,6 +120,7 @@ struct Desktop {
     colors: colors::Colors,
     editor: rule_editor::RuleEditor,
     inspector: inspector::Inspector,
+    nav_hidden: bool,
     plugins: plugins::PluginPage,
     device: device::DeviceTracker,
     panel: SerialPanel,
@@ -178,6 +180,10 @@ pub fn run() {
         .with_assets(AppAssets)
         .run(|cx| {
             gpui_component::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("ctrl-b", ToggleNav, None),
+                KeyBinding::new("ctrl-shift-b", ToggleRightRail, None),
+            ]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit()
@@ -200,6 +206,20 @@ pub fn run() {
                         let desktop = Desktop::new(w, cx);
                         desktop.appearance.apply(w, cx);
                         desktop
+                    });
+                    let weak_nav = view.downgrade();
+                    cx.on_action(move |_: &ToggleNav, cx| {
+                        let _ = weak_nav.update(cx, |s, cx| {
+                            s.toggle_nav();
+                            cx.notify();
+                        });
+                    });
+                    let weak_right = view.downgrade();
+                    cx.on_action(move |_: &ToggleRightRail, cx| {
+                        let _ = weak_right.update(cx, |s, cx| {
+                            s.toggle_right_rail();
+                            cx.notify();
+                        });
                     });
                     #[cfg(test)]
                     view.update(cx, |s, cx| s.run_smoke(w, cx));

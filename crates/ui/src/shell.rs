@@ -22,6 +22,14 @@ pub(super) fn nav_order_for(plugins: &[rustcom_plugin_host::Plugin]) -> Vec<NavT
 }
 
 impl Desktop {
+    pub(super) fn toggle_nav(&mut self) {
+        self.nav_hidden = !self.nav_hidden;
+    }
+
+    pub(super) fn toggle_right_rail(&mut self) {
+        self.inspector.hidden = !self.inspector.hidden;
+    }
+
     pub(super) fn navigate(&mut self, mut page: Page, cx: &mut Context<Self>) {
         if let Page::Plugin(id) = &page
             && !self.plugins.entries.iter().any(|plugin| {
@@ -97,11 +105,90 @@ impl Desktop {
             }))
     }
 
+    fn title_icon_button(
+        cx: &Context<Self>,
+        id: &'static str,
+        icon_name: &'static str,
+        tooltip: &'static str,
+        active: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let tooltip = SharedString::from(tooltip);
+        row()
+            .id(id)
+            // Exclude the button from the title bar's native drag hitbox.
+            .occlude()
+            .size(px(30.))
+            .flex_shrink_0()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(rgb(if active { 0x2b4028 } else { 0x222832 }))
+            .hover(|d| d.bg(rgb(if active { 0x354a31 } else { 0x364250 })))
+            .child(
+                svg()
+                    .path(format!("icons/{icon_name}.svg"))
+                    .size(px(17.))
+                    .text_color(rgb(if active { GREEN } else { TEXT })),
+            )
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
+            .on_click(cx.listener(move |s, _, window, cx| {
+                action(s, window, cx);
+                cx.notify();
+            }))
+    }
+
+    fn layout_controls(&self, cx: &Context<Self>) -> Div {
+        row()
+            .gap(px(4.))
+            .flex_shrink_0()
+            .child(Self::title_icon_button(
+                cx,
+                "toggle-nav",
+                if self.nav_hidden {
+                    "panel-left-open"
+                } else {
+                    "panel-left-close"
+                },
+                if self.nav_hidden {
+                    "显示左侧导航 (Ctrl+B)"
+                } else {
+                    "隐藏左侧导航 (Ctrl+B)"
+                },
+                self.nav_hidden,
+                |s, _, _| s.toggle_nav(),
+            ))
+            .child(Self::title_icon_button(
+                cx,
+                "toggle-right-rail",
+                if self.inspector.hidden {
+                    "panel-right-open"
+                } else {
+                    "panel-right-close"
+                },
+                if self.inspector.hidden {
+                    "显示右侧栏 (Ctrl+Shift+B)"
+                } else {
+                    "隐藏右侧栏 (Ctrl+Shift+B)"
+                },
+                self.inspector.hidden,
+                |s, _, _| s.toggle_right_rail(),
+            ))
+            .child(self.appearance_button(cx))
+    }
+
     fn appearance_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         let image = match self.appearance {
             appearance::Mode::Dark => include_bytes!("../assets/icons/theme-dark.svg").as_slice(),
             appearance::Mode::Light => include_bytes!("../assets/icons/theme-light.svg").as_slice(),
         };
+        let tooltip = SharedString::from(match self.appearance {
+            appearance::Mode::Dark => "切换到浅色主题",
+            appearance::Mode::Light => "切换到深色主题",
+        });
         row()
             .id("cycle-appearance")
             // Exclude the button from the title bar's native drag hitbox.
@@ -113,7 +200,8 @@ impl Desktop {
             .cursor_pointer()
             .bg(rgb(0x222832))
             .hover(|d| d.bg(rgb(0x364250)))
-            .child(svg().data(image).size(px(19.)).text_color(rgb(TEXT)))
+            .child(svg().data(image).size(px(18.)).text_color(rgb(TEXT)))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, window, _| {
                 window.prevent_default();
             })
@@ -214,7 +302,11 @@ impl Render for Desktop {
         self.sync_embedded_windows(window, cx);
         let status = self.status_label();
         let page = self.page.clone();
-        let mut middle = div().flex().flex_1().min_h_0().child(self.nav(cx));
+        let mut middle = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .when(!self.nav_hidden, |d| d.child(self.nav(cx)));
         middle = match page {
             Page::Terminal => middle
                 .when(
@@ -276,7 +368,7 @@ impl Render for Desktop {
                             }
                         )))
                         .child(div().flex_1())
-                        .child(self.appearance_button(cx))
+                        .child(self.layout_controls(cx))
                         .when(!self.archive.replaying() && self.retry.is_some(), |d| {
                             d.child(Self::segment(
                                 cx,

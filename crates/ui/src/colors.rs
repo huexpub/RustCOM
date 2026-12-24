@@ -239,6 +239,18 @@ impl Desktop {
         self.refresh_colors();
         Ok(())
     }
+    /// Temporarily apply highlight settings in memory (e.g. while replaying an
+    /// exported `.rcomlog` snapshot) without overwriting `highlight.json`.
+    pub(super) fn preview_colors(&mut self, settings: Settings) -> Result<(), String> {
+        let mut engine = Engine::compile(&settings)?;
+        engine.set_search(self.find.query.clone());
+        self.colors.reset();
+        self.colors.settings = settings;
+        self.colors.engine = engine;
+        self.find.reset();
+        self.refresh_colors();
+        Ok(())
+    }
 }
 pub(super) fn styled(
     text: &str,
