@@ -7,10 +7,10 @@ RustCOM 是 Windows 上的串口调试与插件工作台，主体使用 Rust、T
 | 文档 | 内容 |
 |---|---|
 | [主体框架与插件架构](architecture.md) | 主体分层、串口共享会话、插件进程边界、三类插件形态、Tab 页输入与扩展页帧生成链路 |
-| [编写插件](plugin-guide.md) | 三类插件形态、清单字段、Tab 页输入/执行、API v7 声明式 UI、扩展页 `describe`/`preview`/`execute` 与观察/解码、SDK、打包签名与更新 |
+| [编写插件](plugin-guide.md) | 三类插件形态、清单字段（含自带 `icon_svg`）、Tab 页输入/执行、API v7 声明式 UI、扩展页 `describe`/`preview`/`execute` 与观察/解码、SDK、打包签名与更新 |
 | [插件与扩展契约速查](plugin-extension-contract.md) | API v8 插件开发边界、`serial_extensions` v4 命令角色、输入/预览/执行 JSON 契约、扩展栏交互与常见易错点 |
 | [协议参考](protocol.md) | JSON Lines 线协议、API v1–v8、串口调用限制、共享调度与串口扩展描述约束 |
-| [功能与使用](features.md) | 串口页、日志与缩略图、右栏工具、扩展页交互、多端口共享和本地数据目录 |
+| [功能与使用](features.md) | 串口页、置顶与侧栏切换、字体缩放、`.rcomlog` 导入导出、日志与缩略图、右栏工具、扩展页交互、多端口共享和本地数据目录 |
 | [更新](updates.md) | 主程序 GitHub Release 检查、插件签名清单与更新提示 |
 
 ## 示例与 SDK

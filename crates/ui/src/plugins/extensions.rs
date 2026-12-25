@@ -1571,8 +1571,7 @@ impl Desktop {
             .rounded_md()
             .justify_center()
             .child(
-                svg()
-                    .path(plugin_icon_path(plugin.icon.as_deref()))
+                plugin_icon(plugin.icon_svg.as_deref(), plugin.icon.as_deref())
                     .size(px(17.))
                     .text_color(rgb(if active { GREEN } else { DIM })),
             );
@@ -2610,8 +2609,7 @@ impl Desktop {
                     .items_center()
                     .gap_2()
                     .child(
-                        svg()
-                            .path(plugin_icon_path(plugin.icon.as_deref()))
+                        plugin_icon(plugin.icon_svg.as_deref(), plugin.icon.as_deref())
                             .size(px(18.))
                             .flex_shrink_0()
                             .text_color(rgb(DIM)),
@@ -4076,6 +4074,7 @@ fn extension_tab_label_prefers_tab_then_loaded_page_title() {
         description: String::new(),
         short_name: None,
         icon: None,
+        icon_svg: None,
         version: "0.1.0".into(),
         source: "test".into(),
         enabled: true,

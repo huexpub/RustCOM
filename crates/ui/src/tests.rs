@@ -45,6 +45,7 @@ fn plugin(
         description: String::new(),
         short_name: None,
         icon: None,
+        icon_svg: None,
         version: "1.0.0".into(),
         source: "test".into(),
         enabled,

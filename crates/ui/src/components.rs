@@ -41,6 +41,16 @@ pub(super) fn plugin_icon_path(icon: Option<&str>) -> String {
     }
 }
 
+/// Build an SVG element for a plugin icon, preferring plugin-bundled `icon_svg`
+/// bytes over built-in asset names.
+pub(super) fn plugin_icon(icon_svg: Option<&str>, icon: Option<&str>) -> Svg {
+    if let Some(raw) = icon_svg.map(str::trim).filter(|s| !s.is_empty()) {
+        svg().data(raw.as_bytes())
+    } else {
+        svg().path(plugin_icon_path(icon))
+    }
+}
+
 impl Desktop {
     pub(super) fn button(
         cx: &Context<Self>,

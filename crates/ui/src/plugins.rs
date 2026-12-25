@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 mod extensions;
 mod decode;
-mod embedded;
+pub(super) mod embedded;
 mod live;
 mod ports;
 #[cfg(test)]

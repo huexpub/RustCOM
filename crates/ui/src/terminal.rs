@@ -120,7 +120,19 @@ impl Desktop {
             .chain(self.blocks.blocks().back().map(|block| block.elapsed))
             .max()
             .unwrap_or_default();
-        self.time_mode.column_width(latest)
+        px(self.time_mode.column_width(latest).as_f32() * (self.rx_font_size / RX_FONT_DEFAULT))
+    }
+
+    fn set_rx_font_size(&mut self, size: f32) {
+        let clamped = size.round().clamp(RX_FONT_MIN, RX_FONT_MAX);
+        if (self.rx_font_size - clamped).abs() < f32::EPSILON {
+            return;
+        }
+        self.rx_font_size = clamped;
+        let len = self.blocks.blocks().len();
+        self.block_scroll.reset(len);
+        self.hex_scroll.reset(len);
+        let _ = self.save_preferences();
     }
     pub(super) fn log_time_text(
         &self,
@@ -160,6 +172,9 @@ impl Desktop {
         let time_width = self.log_time_width();
         let rx = dir == Direction::Rx;
         let color = appearance::direction_color(dir);
+        let font_size = self.rx_font_size;
+        let meta_size = (font_size - 1.).max(10.);
+        let row_height = (font_size + 9.).round();
         let mut body = col()
             .id((
                 "record",
@@ -170,9 +185,9 @@ impl Desktop {
                 },
             ))
             .w_full()
-            .py_1()
             .px_3()
-            .font_family("Consolas");
+            .font_family("Consolas")
+            .text_size(px(font_size));
         let add_line = |line: usize, text: String, raw: &[u8], offset: usize| {
             let painted = block.and_then(|b| self.colors.line(b, line));
             let text = painted.map_or(text, |p| p.text.clone());
@@ -181,7 +196,7 @@ impl Desktop {
             let mut item = col().id(("line", line)).w_full().child(
                 row()
                     .id("toggle")
-                    .h(px(22.))
+                    .h(px(row_height))
                     .gap_1()
                     .cursor_pointer()
                     .when(open, |d| d.bg(rgb(LINE)))
@@ -192,15 +207,16 @@ impl Desktop {
                         } else {
                             String::new()
                         })
+                        .text_size(px(meta_size))
                         .w(time_width)
                         .flex_shrink_0()
                         .whitespace_nowrap(),
                     )
                     .child(
                         div()
-                            .w(px(18.))
+                            .w(px((font_size * 1.45).round()))
                             .flex_shrink_0()
-                            .text_size(px(12.))
+                            .text_size(px(meta_size))
                             .text_color(rgb(color))
                             .whitespace_nowrap()
                             .child(if line != 0 && !filtered {
@@ -213,6 +229,7 @@ impl Desktop {
                     )
                     .child(
                         muted(if open { "−" } else { "+" })
+                            .text_size(px(meta_size))
                             .w(px(12.))
                             .flex_shrink_0()
                             .whitespace_nowrap(),
@@ -223,7 +240,11 @@ impl Desktop {
                         self.find.current,
                     )))
                     .when(line == 0, |d| {
-                        d.child(muted(format!("{} B", bytes.len())).flex_shrink_0())
+                        d.child(
+                            muted(format!("{} B", bytes.len()))
+                                .text_size(px(meta_size))
+                                .flex_shrink_0(),
+                        )
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.toggle_detail(seq, line) {
@@ -533,6 +554,91 @@ impl Desktop {
                         }
                         cx.notify();
                     })),
+            )
+            .when(live, |d| {
+                d.child(div().w(px(1.)).h(px(14.)).mx(px(1.)).bg(rgb(LINE)))
+                    .child(
+                        row()
+                            .id("record")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .gap(px(4.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .font_weight(if record {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .bg(rgb(if record { 0x3b1f22 } else { PANEL }))
+                            .text_color(rgb(if record { 0xff938b } else { DIM }))
+                            .hover(move |h| {
+                                h.bg(rgb(if record { 0x4c2529 } else { 0x222832 }))
+                                    .text_color(rgb(if record { 0xff938b } else { TEXT }))
+                            })
+                            .child(
+                                icon("circle-dot")
+                                    .size(px(13.))
+                                    .text_color(rgb(if record { 0xef4444 } else { DIM })),
+                            )
+                            .child("记录")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.toggle_recording();
+                                cx.notify();
+                            })),
+                    )
+            });
+        let font_stepper = row()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE))
+            .child(
+                row()
+                    .id("rx-font-dec")
+                    .size(px(22.))
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|h| h.bg(rgb(0x222832)))
+                    .child(icon("minus").size(px(12.)).text_color(rgb(
+                        if self.rx_font_size > RX_FONT_MIN {
+                            TEXT
+                        } else {
+                            0x667382
+                        },
+                    )))
+                    .tooltip(|w, cx| Tooltip::new("缩小接收区字体").build(w, cx))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.set_rx_font_size(s.rx_font_size - 1.);
+                        cx.notify();
+                    })),
+            )
+            .child(div().w(px(1.)).h(px(12.)).bg(rgb(LINE)))
+            .child(
+                row()
+                    .id("rx-font-inc")
+                    .size(px(22.))
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|h| h.bg(rgb(0x222832)))
+                    .child(icon("plus").size(px(12.)).text_color(rgb(
+                        if self.rx_font_size < RX_FONT_MAX {
+                            TEXT
+                        } else {
+                            0x667382
+                        },
+                    )))
+                    .tooltip(|w, cx| Tooltip::new("放大接收区字体").build(w, cx))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.set_rx_font_size(s.rx_font_size + 1.);
+                        cx.notify();
+                    })),
             );
         let controls = row()
             .flex_wrap()
@@ -543,37 +649,6 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(mode_segment)
-            .when(live, |d| {
-                d.child(
-                    row()
-                        .id("record")
-                        .h(px(26.))
-                        .px(px(9.))
-                        .gap(px(5.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .border_1()
-                        .border_color(rgb(if record { 0xef4444 } else { LINE }))
-                        .bg(rgb(if record { 0x3b1f22 } else { BG }))
-                        .text_color(rgb(if record { 0xff938b } else { DIM }))
-                        .hover(move |h| {
-                            h.bg(rgb(if record { 0x4c2529 } else { 0x222832 }))
-                                .text_color(rgb(if record { 0xff938b } else { TEXT }))
-                        })
-                        .child(
-                            div()
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(rgb(if record { 0xef4444 } else { 0x667382 })),
-                        )
-                        .child("记录")
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.toggle_recording();
-                            cx.notify();
-                        })),
-                )
-            })
             .child(
                 row()
                     .h(px(22.))
@@ -638,6 +713,8 @@ impl Desktop {
                 ))
                 .child(toolbar_separator())
             })
+            .child(font_stepper)
+            .child(toolbar_separator())
             .child(Self::receive_tool_button(
                 cx,
                 "export",

@@ -71,6 +71,7 @@ impl Desktop {
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
         image: Option<&'static [u8]>,
+        icon_svg: Option<&str>,
         icon_path: Option<String>,
         active: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -78,6 +79,9 @@ impl Desktop {
         let color = if active { GREEN } else { DIM };
         let icon = match image {
             Some(data) => svg().data(data).size(px(23.)).text_color(rgb(color)),
+            None if icon_svg.is_some() => plugin_icon(icon_svg, None)
+                .size(px(23.))
+                .text_color(rgb(color)),
             None => svg()
                 .path(icon_path.unwrap_or_else(|| "icons/puzzle.svg".into()))
                 .size(px(23.))
@@ -177,6 +181,21 @@ impl Desktop {
                 self.inspector.hidden,
                 |s, _, _| s.toggle_right_rail(),
             ))
+            .child(Self::title_icon_button(
+                cx,
+                "toggle-topmost",
+                if self.always_on_top { "pin" } else { "pin-off" },
+                if self.always_on_top {
+                    "取消窗口置顶"
+                } else {
+                    "窗口置顶（不被其它应用遮挡）"
+                },
+                self.always_on_top,
+                |s, window, _| {
+                    s.always_on_top = !s.always_on_top;
+                    plugins::embedded::set_always_on_top(window, s.always_on_top);
+                },
+            ))
             .child(self.appearance_button(cx))
     }
 
@@ -229,6 +248,7 @@ impl Desktop {
                         "串口",
                         Some(include_bytes!("../assets/terminal.svg").as_slice()),
                         None,
+                        None,
                         self.page == Page::Terminal,
                         |s, _, cx| s.navigate(Page::Terminal, cx),
                     ));
@@ -238,6 +258,7 @@ impl Desktop {
                     let label = plugin
                         .and_then(|plugin| plugin.tab.clone())
                         .unwrap_or_else(|| id.clone());
+                    let icon_svg = plugin.and_then(|plugin| plugin.icon_svg.as_deref());
                     let icon_path = plugin.map(|plugin| plugin_icon_path(plugin.icon.as_deref()));
                     let active = self.page == Page::Plugin(id.clone());
                     let target = Page::Plugin(id.clone());
@@ -246,6 +267,7 @@ impl Desktop {
                         SharedString::from(format!("plugin-nav-{id}")),
                         label,
                         None,
+                        icon_svg,
                         icon_path,
                         active,
                         move |s, _, cx| s.navigate(target.clone(), cx),
@@ -258,6 +280,7 @@ impl Desktop {
                         "历史",
                         Some(include_bytes!("../assets/history.svg").as_slice()),
                         None,
+                        None,
                         self.page == Page::History,
                         |s, _, cx| s.navigate(Page::History, cx),
                     ));
@@ -268,6 +291,7 @@ impl Desktop {
                         ("nav", 2usize),
                         "插件",
                         Some(include_bytes!("../assets/plugins.svg").as_slice()),
+                        None,
                         None,
                         self.page == Page::Plugins,
                         |s, _, cx| s.navigate(Page::Plugins, cx),
@@ -290,6 +314,7 @@ impl Desktop {
                 ("nav", 3usize),
                 "设置",
                 Some(include_bytes!("../assets/settings.svg").as_slice()),
+                None,
                 None,
                 self.page == Page::Settings,
                 |s, _, cx| s.navigate(Page::Settings, cx),

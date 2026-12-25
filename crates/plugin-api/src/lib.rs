@@ -124,6 +124,9 @@ pub struct Manifest {
     /// Optional SVG icon name used for navigation tabs, extension tabs and toolbar slots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Optional inline SVG markup bundled directly by the plugin (takes priority over `icon`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_svg: Option<String>,
     pub version: String,
     pub api_min: u32,
     pub api_max: u32,
@@ -172,6 +175,55 @@ fn icon_name(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
 }
+fn valid_icon_svg(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("<svg") || !lower.ends_with("</svg>") {
+        return false;
+    }
+    let sanitized = lower.replace("http://www.w3.org/2000/svg", "");
+    for forbidden in [
+        "<script",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<image",
+        "javascript:",
+        "http://",
+        "https://",
+        "xlink:href",
+        "href=",
+        "data:",
+    ] {
+        if sanitized.contains(forbidden) {
+            return false;
+        }
+    }
+    // Reject inline event handler attributes such as `onload=` or `onclick=`.
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i].is_ascii_whitespace() && &bytes[i + 1..i + 3] == b"on" {
+            let mut j = i + 3;
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b'=' {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
 impl Manifest {
     pub fn tab_label(&self) -> Option<&str> {
         self.tab.as_deref()
@@ -203,6 +255,10 @@ impl Manifest {
             || semver::Version::parse(&self.version).is_err()
             || !text_ok(&self.description, 256)
             || self.icon.as_deref().is_some_and(|icon| !icon_name(icon))
+            || self
+                .icon_svg
+                .as_deref()
+                .is_some_and(|svg| !valid_icon_svg(svg))
             || self
                 .short_name
                 .as_deref()
@@ -562,6 +618,7 @@ mod tests {
             description: String::new(),
             short_name: None,
             icon: None,
+            icon_svg: None,
             version: "1.0.0".into(),
             api_min: api.0,
             api_max: api.1,
@@ -616,6 +673,15 @@ mod tests {
         m.short_name = Some("TTS".into());
         m.icon = Some("voice".into());
         assert!(m.validate().is_ok());
+        m.icon_svg = Some(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>"#.into());
+        assert!(m.validate().is_ok());
+        m.icon_svg = Some(r#"<svg xmlns="http://evil.example/svg"></svg>"#.into());
+        assert!(m.validate().is_err());
+        m.icon_svg = Some(r#"<svg viewBox="0 0 24 24" onload="alert(1)"></svg>"#.into());
+        assert!(m.validate().is_err());
+        m.icon_svg = Some(r#"<svg><script>x</script></svg>"#.into());
+        assert!(m.validate().is_err());
+        m.icon_svg = None;
         m.icon = Some("Bad Icon".into());
         assert!(m.validate().is_err());
         m.icon = Some("voice".into());

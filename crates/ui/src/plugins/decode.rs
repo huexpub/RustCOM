@@ -650,6 +650,7 @@ mod tests {
             description: String::new(),
             short_name: None,
             icon: None,
+            icon_svg: None,
             version: "0.1.0".into(),
             source: "test".into(),
             enabled: true,

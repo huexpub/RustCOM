@@ -27,6 +27,8 @@ pub(super) struct Preferences {
     pub(super) ending: usize,
     #[serde(default = "default_tx_height")]
     pub(super) tx_height: f32,
+    #[serde(default = "default_rx_font_size")]
+    pub(super) rx_font_size: f32,
     pub(super) auto_updates: bool,
     pub(super) record_default: bool,
     pub(super) appearance: appearance::Mode,
@@ -34,6 +36,10 @@ pub(super) struct Preferences {
 
 fn default_tx_height() -> f32 {
     TX_DEFAULT_HEIGHT
+}
+
+fn default_rx_font_size() -> f32 {
+    RX_FONT_DEFAULT
 }
 
 impl Default for Preferences {
@@ -49,6 +55,7 @@ impl Default for Preferences {
             tx_hex: false,
             ending: 0,
             tx_height: TX_DEFAULT_HEIGHT,
+            rx_font_size: RX_FONT_DEFAULT,
             auto_updates: true,
             record_default: false,
             appearance: Default::default(),
@@ -86,6 +93,11 @@ fn read(path: &Path) -> io::Result<Preferences> {
         || !(TX_MIN_HEIGHT..=TX_MAX_HEIGHT).contains(&prefs.tx_height)
     {
         prefs.tx_height = TX_DEFAULT_HEIGHT;
+    }
+    if !prefs.rx_font_size.is_finite()
+        || !(RX_FONT_MIN..=RX_FONT_MAX).contains(&prefs.rx_font_size)
+    {
+        prefs.rx_font_size = RX_FONT_DEFAULT;
     }
     if prefs.config.port.trim().is_empty() || prefs.config.baud == 0 {
         prefs.config = Config::default();
@@ -192,6 +204,7 @@ impl Desktop {
             tx_hex: self.tx_hex,
             ending: self.ending,
             tx_height: self.tx_height.as_f32(),
+            rx_font_size: self.rx_font_size,
             auto_updates: self.updates.automatic,
             record_default: self.record_default,
             appearance: self.appearance,
@@ -252,6 +265,7 @@ mod tests {
             tx_hex: true,
             ending: 3,
             tx_height: 220.,
+            rx_font_size: 16.,
             auto_updates: false,
             record_default: true,
             appearance: appearance::Mode::Light,

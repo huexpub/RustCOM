@@ -55,6 +55,9 @@ const TX_DEFAULT_HEIGHT: f32 = 148.;
 const TX_MIN_HEIGHT: f32 = 118.;
 const TX_MAX_HEIGHT: f32 = 1200.;
 const TX_MAX_VIEWPORT_FRACTION: f32 = 0.62;
+const RX_FONT_DEFAULT: f32 = 13.;
+const RX_FONT_MIN: f32 = 10.;
+const RX_FONT_MAX: f32 = 24.;
 const EXCLUDE_BLUETOOTH: &str = "蓝牙|Bluetooth|BTHENUM";
 actions!(rustcom, [ToggleNav, ToggleRightRail]);
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -121,6 +124,7 @@ struct Desktop {
     editor: rule_editor::RuleEditor,
     inspector: inspector::Inspector,
     nav_hidden: bool,
+    always_on_top: bool,
     plugins: plugins::PluginPage,
     device: device::DeviceTracker,
     panel: SerialPanel,
@@ -162,6 +166,7 @@ struct Desktop {
     ending: usize,
     tx_height: Pixels,
     tx_resize_origin: Option<(Pixels, Pixels)>,
+    rx_font_size: f32,
     dtr: bool,
     rts: bool,
     hex_scroll: ListState,

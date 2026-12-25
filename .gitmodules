@@ -4,3 +4,6 @@
 [submodule "private/plugins/rustcom_plugin_tts"]
 	path = private/plugins/rustcom_plugin_tts
 	url = git@git.lotenall.com:rustcom/rustcom_plugin_tts.git
+[submodule "private/plugins/rustcom_plugin_espfs"]
+	path = private/plugins/rustcom_plugin_espfs
+	url = git@git.lotenall.com:rustcom/rustcom_plugin_espfs.git

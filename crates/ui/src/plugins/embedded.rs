@@ -13,10 +13,10 @@ use rustcom_plugin_host::{
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{
-        GWL_STYLE, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, GetWindowLongPtrW, GetClientRect, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetParent,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GetWindowLongPtrW, GetClientRect, WS_CAPTION,
+        WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     },
 };
 
@@ -107,6 +107,31 @@ pub(crate) fn gpui_hwnd(window: &gpui::Window) -> Option<isize> {
         _ => None,
     }
 }
+
+/// Toggle the host window's Windows topmost z-order flag.
+#[cfg(windows)]
+pub(crate) fn set_always_on_top(window: &gpui::Window, on_top: bool) {
+    if let Some(hwnd) = gpui_hwnd(window) {
+        unsafe {
+            SetWindowPos(
+                hwnd as HWND,
+                if on_top {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_always_on_top(_window: &gpui::Window, _on_top: bool) {}
 
 /// Compute the host-client rectangle reserved for a plugin-owned page.
 ///
