@@ -70,6 +70,7 @@ cargo run --locked
 | `history/*.log` | 串口记录，JSON Lines，首行为版本与端口信息 |
 | `plugins.json` | 已安装插件登记、启用状态、清单快照和文件摘要 |
 | `plugins/<id>/...` | 宿主管理的已安装插件目录与升级回滚快照 |
+| `plugin-data/<id>/settings.json` | 插件持久化配置（含 `schema` 架构版本与 `plugin_version`，独立于插件升级与回滚）；同目录下可放插件业务数据子目录 |
 | `update-release.json` | 最近一次成功获取的 GitHub 主程序 Release JSON 原始缓存 |
 
 个人数据格式独立于主程序；遇到未知或损坏的设置/插件登记时，应用保留原文件并提示，避免覆盖。升级前可备份整个个人目录；回滚插件只回退插件版本，不回退个人设置或日志。

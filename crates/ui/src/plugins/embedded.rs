@@ -20,6 +20,25 @@ use windows_sys::Win32::{
     },
 };
 
+#[cfg(windows)]
+fn play_system_beep(tone: UiTone) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBeep(u_type: u32) -> i32;
+    }
+    let kind: u32 = match tone {
+        UiTone::Danger => 0x0000_0010,  // MB_ICONHAND
+        UiTone::Warning => 0x0000_0030, // MB_ICONEXCLAMATION
+        _ => 0x0000_0040,               // MB_ICONASTERISK
+    };
+    unsafe {
+        let _ = MessageBeep(kind);
+    }
+}
+
+#[cfg(not(windows))]
+fn play_system_beep(_tone: UiTone) {}
+
 /// A native child window owned by a plugin process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EmbeddedWindow {
@@ -567,6 +586,43 @@ impl Desktop {
                 }
                 self.plugins.cancel_running_for(id);
                 (true, "已请求取消当前命令".into())
+            }
+            UiHostAction::Notify {
+                message,
+                tone,
+                speak,
+            } => {
+                let text = message.trim();
+                if text.is_empty() {
+                    return (false, "通知内容不能为空".into());
+                }
+                let capped: String = text.chars().take(240).collect();
+                let label = self
+                    .plugins
+                    .entries
+                    .iter()
+                    .find(|plugin| plugin.id == id)
+                    .map(|plugin| {
+                        plugin
+                            .tab
+                            .as_deref()
+                            .or(plugin.short_name.as_deref())
+                            .unwrap_or(&plugin.name)
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| id.to_string());
+                self.notify_event("插件", format!("{label} · {capped}"), None);
+                if let Some(phrase) = speak.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let spoken = self
+                        .plugins
+                        .host
+                        .as_mut()
+                        .is_some_and(|host| host.speak(phrase));
+                    if !spoken {
+                        play_system_beep(tone);
+                    }
+                }
+                (true, String::new())
             }
         }
     }

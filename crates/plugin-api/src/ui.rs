@@ -202,6 +202,16 @@ pub enum UiHostAction {
     ToggleObserver,
     /// Cancel the currently running command for this plugin.
     CancelCommand,
+    /// Post a notification message into RustCOM's unified right-rail notification center.
+    /// When `speak` is provided, the host routes it to an enabled `tts.speak` service plugin
+    /// (without requiring serial extension activation), or falls back to a system beep.
+    Notify {
+        message: String,
+        #[serde(default)]
+        tone: UiTone,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speak: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

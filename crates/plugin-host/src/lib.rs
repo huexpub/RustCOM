@@ -952,6 +952,53 @@ impl Host {
             .is_some_and(|entry| entry.manifest.ui_presentation == UiPresentation::EmbeddedWindow)
     }
 
+    /// Route a short text phrase to the first enabled plugin declaring the `tts.speak` service.
+    /// Runs asynchronously in the background without requiring serial connection or extension activation.
+    /// Returns `true` if a `tts.speak` provider was found and dispatched.
+    pub fn speak(&mut self, text: &str) -> bool {
+        let clean: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
+        let trimmed = clean.trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.enabled
+                    && entry.manifest.services.iter().any(|s| s == "tts.speak")
+                    && entry
+                        .manifest
+                        .commands
+                        .iter()
+                        .any(|c| c.id == "speak" && !c.serial)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        let task = Task::Command {
+            request: rustcom_plugin_api::Request::Invoke {
+                id: 1,
+                command: "speak".into(),
+                input: trimmed,
+            },
+            binding: None,
+            usb_jtag: false,
+            timeout_secs: 15,
+        };
+        if let Ok(job) = Job::start(entry, task, &self.path) {
+            self.stopping.push(job);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn drain_ui(&mut self) -> Vec<RuntimeUiEvent> {
         let mut out = Vec::new();
         let mut finished = Vec::new();
@@ -1118,6 +1165,11 @@ impl Host {
     pub fn drain(&mut self) -> Vec<Update> {
         self.stopping.retain(|job| !job.done());
         let mut out = std::mem::take(&mut self.completed);
+        for job in &mut self.jobs {
+            if job.ui_request.is_some() {
+                job.collect(&mut out, false);
+            }
+        }
         let mut ended = vec![];
         for (id, job) in &mut self.observers {
             if job.done() {

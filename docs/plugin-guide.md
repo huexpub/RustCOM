@@ -342,6 +342,7 @@ API v7 插件可以完全声明自有 Tab 页的布局和内容，宿主不按�
 - 宿主启动持久 UI 进程（环境变量 `RUSTCOM_PLUGIN_UI_MODE=embedded_window`），握手后发送 `ui_window_init`；插件用 `ui_window` 返回 HWND 并以 `result` 结束初始化（限时 15 秒）。
 - 宿主把该 HWND 设为主窗口的子窗口，按左侧 Tab 内容区（排除标题栏、导航、状态栏、右栏和已打开侧面板）同步位置、大小与显隐；切走 Tab 只隐藏、不杀进程。
 - 插件通过 `ui_command` 请求宿主执行清单中声明的命令，宿主通过 `ui_command_result` 回传结果，并用 `ui_panel` 推送命令/观察进程的面板。插件仍不直接打开串口，串口读写完全由宿主执行。
+- 面向用户的提示、完成或错误消息可通过 `ui_host_action` 的 `notify { message, tone? }` 统一推送到 RustCOM 右侧「通知」中心（自动带上插件名并弹出轻量气泡与未读角标），避免各插件自行实现重复的通知栏。
 - 宿主通过 `ui_host_state` 推送连接状态、端口和主题（`theme` 为 `dark` / `light`）；插件通过 `ui_host_action`（`select_port`、`configure_port`、`open_port`、`close_port`、`reconnect_port`、`toggle_observer`、`cancel_command`）请求宿主能力动作，宿主用 `ui_host_result` 回复结果。`configure_port` 可携带独立于 RustCOM 串口页的 `port`、`baud`、`data_bits`、`parity`、`stop_bits`、`flow_control` 和 `open` 标志；实际打开、关闭、参数校验与共享会话冲突检查仍由宿主执行。
 - **插件弹窗完全由插件自由设计。** 插件可以在自己的 GPUI 窗口中创建配置弹窗、确认弹窗、表单、向导、进度层、错误提示和自定义遮罩。RustCOM 不会把这些弹窗改写成宿主页面，也不限制插件使用 GPUI 或其他随插件分发的原生 UI 组件。
 - 嵌入式插件的自由范围是插件自己的窗口客户区。弹窗应绘制在该窗口内部，背景区域由插件自己处理输入阻断和焦点恢复。插件也可以创建额外的原生窗口，但必须自行处理窗口生命周期、焦点、DPI、位置、关闭和宿主退出；RustCOM 只管理通过 `ui_window` 注册的主嵌入窗口。
@@ -762,3 +763,37 @@ $env:RUSTCOM_PUBLISHER_KEY = $public
 - 用模拟回环测试读写、进度面板、取消和退出；真实串口命令应处理 `bind.demo == true`、连接代次变化、超时和进程退出。
 - 对文件写入先校验路径，拒绝路径穿越和符号链接；对破坏性操作添加 `confirm` 和合理 `timeout_secs`，失败时返回错误而不是伪造成功。扩展页的静态确认放在模板/快捷指令的 `confirm`，依赖参数的动态确认放在 `preview.confirm`。
 - 插件页的公开示例可以直接作为起点：先看 `examples/crc16/src/main.rs` 的最小协议，再看 `examples/xmodem/src/main.rs` 的 SDK、长事务和进度面板用法。
+
+## 12. 插件数据目录与 `settings.json` 参数规范
+
+插件需要持久化自身界面布局、运行参数或业务方案时，应统一写入个人数据目录，**禁止**向 `%LOCALAPPDATA%\RustCOM\plugins\<id>\` 写入可变数据（升级或回滚插件会替换该目录）：
+
+```text
+%LOCALAPPDATA%\RustCOM\plugin-data\<plugin_id>\
+  settings.json       # 插件自身参数与界面状态（必须带 schema 版本）
+  ...                 # 其他插件业务数据子目录（如 bundles/、profiles/ 等）
+```
+
+### `settings.json` 约定
+
+1. **命名与路径**：目录名必须与清单 `plugin.json` 的 `id` 完全一致（例如 `rustcom.espfs` → `%LOCALAPPDATA%\RustCOM\plugin-data\rustcom.espfs\settings.json`）。
+2. **版本字段**：顶层必须包含整数型 `schema`（从 `1` 起递增，标识配置结构版本）和字符串型 `plugin_version`（写入该文件的插件版本，用于排查与兼容）：
+   ```json
+   {
+     "schema": 1,
+     "plugin_version": "0.1.0",
+     "right_width": 460.0,
+     "baud": 921600
+   }
+   ```
+3. **升级与容错**：
+   - 除 `schema` 外，其余字段均应提供默认值（如 Rust 的 `#[serde(default)]`），缺省字段自动回退默认值，未知字段宽容忽略。
+   - 当插件未来升级结构时递增 `schema`，启动读取时按旧 `schema` 做迁移；遇到无法识别的更高版本或损坏 JSON 时，不崩溃、安全回退默认值，避免静默覆盖用户原文件。
+   - 写入时推荐先写同目录临时文件（如 `settings.json.tmp`）再替换，防止中断导致配置损坏。
+
+## 13. 插件间松耦合服务（`services` 与 `Notify.speak`）
+
+插件之间禁止直接互相调用或硬编码依赖其他插件 ID，统一通过 RustCOM 核心按**服务能力**路由：
+
+1. **提供服务（如 TTS 插件）**：在 `plugin.json` 中声明 `"services": ["tts.speak"]`，并提供离线命令 `{"id": "speak", "title": "语音播报", "serial": false}`（`input` 为待朗读的纯文本）。只要插件在「插件管理」中处于**已启用**状态，宿主即可随时后台调用，**无需连接串口或激活串口扩展**。
+2. **消费服务（任意嵌入式插件）**：发送 `UiHostAction::Notify { message, tone, speak: Some("烧录成功") }` 时，宿主会先推送右侧通知，再自动查找已启用的 `tts.speak` 插件朗读 `speak` 短语；若未安装或未启用 TTS 插件，则静默兜底播放 Windows 系统提示音（按 `tone` 区分成功/警告/错误音调）。

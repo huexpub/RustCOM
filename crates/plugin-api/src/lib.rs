@@ -132,6 +132,9 @@ pub struct Manifest {
     pub api_max: u32,
     pub entry: String,
     pub capabilities: Vec<String>,
+    /// Optional host-routed utility services provided by this plugin (e.g. `"tts.speak"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
     pub commands: Vec<Command>,
     /// Ordered page sections. Commands with `group` must reference a declared title.
     #[serde(default)]
@@ -302,6 +305,22 @@ impl Manifest {
             || self.commands.iter().any(|c| c.demo_only && !c.serial)
         {
             return Err("插件能力与命令或协议版本不匹配".into());
+        }
+        if !self.services.is_empty() {
+            let mut seen = HashSet::new();
+            for service in &self.services {
+                if !seen.insert(service) {
+                    return Err("插件服务声明重复".into());
+                }
+                match service.as_str() {
+                    "tts.speak" => {
+                        if !self.commands.iter().any(|c| c.id == "speak" && !c.serial) {
+                            return Err("声明 tts.speak 服务必须提供非串口命令 speak".into());
+                        }
+                    }
+                    _ => return Err(format!("不支持的插件服务声明: {service}")),
+                }
+            }
         }
         let mut ids = HashSet::new();
         let groups_valid = self.groups.len() <= 8
@@ -624,6 +643,7 @@ mod tests {
             api_max: api.1,
             entry: "test.exe".into(),
             capabilities: capabilities.iter().map(|s| s.to_string()).collect(),
+            services: vec![],
             commands: vec![Command {
                 id: "check".into(),
                 title: "Check".into(),
@@ -962,6 +982,19 @@ mod tests {
         assert!(configure.contains(r#""flow_control":"hardware""#));
         let closed = serde_json::to_string(&UiHostAction::ClosePort).unwrap();
         assert_eq!(closed, r#"{"type":"close_port"}"#);
+        let notify = serde_json::to_string(&UiHostAction::Notify {
+            message: "完成".into(),
+            tone: UiTone::Success,
+            speak: Some("烧录成功".into()),
+        })
+        .unwrap();
+        assert!(notify.contains(r#""type":"notify""#));
+        assert!(notify.contains(r#""speak":"烧录成功""#));
+        assert!(matches!(
+            serde_json::from_str::<UiHostAction>(&notify).unwrap(),
+            UiHostAction::Notify { message, tone: UiTone::Success, speak }
+                if message == "完成" && speak.as_deref() == Some("烧录成功")
+        ));
     }
 
     #[test]
