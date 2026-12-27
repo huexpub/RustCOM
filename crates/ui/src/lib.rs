@@ -28,6 +28,7 @@ mod history;
 mod inspector;
 mod log;
 mod log_time;
+mod logfs;
 mod minimap;
 mod plugins;
 mod preferences;
@@ -68,11 +69,13 @@ enum Page {
     Plugin(String),
     Settings,
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 enum SettingsTab {
     Filter,
+    Baud,
     Display,
     History,
+    Plugin(String),
     Appearance,
     Updates,
 }
@@ -167,11 +170,20 @@ struct Desktop {
     tx_height: Pixels,
     tx_resize_origin: Option<(Pixels, Pixels)>,
     rx_font_size: f32,
+    plugin_nav_order: Vec<String>,
+    icon_only_menu: bool,
+    custom_bauds: Vec<u32>,
+    custom_baud_input: Entity<InputState>,
+    custom_baud_modal: bool,
+    custom_baud_error: Option<String>,
+    plugin_settings: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    settings_search: Entity<InputState>,
     dtr: bool,
     rts: bool,
     hex_scroll: ListState,
     message: String,
     recording: recording::Recording,
+    logfs: logfs::LogFs,
     archive: history::Archive,
     export_menu: bool,
     text_rows: ExpandedRows,

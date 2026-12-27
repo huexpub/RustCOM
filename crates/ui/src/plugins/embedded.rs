@@ -5,18 +5,19 @@
 
 use super::*;
 use rustcom_plugin_host::{
-    Plugin, UiConnectionState, UiDataBits, UiFlowControl, UiHostAction, UiHostState, UiParity,
-    UiPortOption, UiPresentation, UiStopBits, UiThemeMode, UiTone,
+    Plugin, UiConnectionState, UiDataBits, UiFlowControl, UiHighlightRule, UiHostAction,
+    UiHostState, UiParity, UiPortOption, UiPresentation, UiStopBits, UiThemeMode, UiTone,
 };
 
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{
-        GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+        GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetParent,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, GetWindowLongPtrW, GetClientRect, WS_CAPTION,
-        WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GetWindowLongPtrW, GetClientRect, WA_ACTIVE,
+        WA_INACTIVE, WM_ACTIVATE, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME,
     },
 };
 
@@ -100,8 +101,17 @@ impl EmbeddedWindow {
     /// Show or hide the plugin window without destroying its process.
     #[cfg(windows)]
     pub(crate) fn set_visible(&self, visible: bool) {
+        let child = self.child as HWND;
         unsafe {
-            ShowWindow(self.child as HWND, if visible { SW_SHOW } else { SW_HIDE });
+            ShowWindow(child, if visible { SW_SHOW } else { SW_HIDE });
+            // WS_CHILD windows never receive top-level WM_ACTIVATE automatically;
+            // notifying the child asynchronously lets embedded GPUI windows show blinking carets.
+            let _ = PostMessageW(
+                child,
+                WM_ACTIVATE,
+                if visible { WA_ACTIVE } else { WA_INACTIVE } as usize,
+                0,
+            );
         }
     }
 
@@ -161,7 +171,8 @@ pub(crate) fn set_always_on_top(_window: &gpui::Window, _on_top: bool) {}
 pub(crate) fn host_client_rect(
     parent: isize,
     scale_factor: f32,
-    show_rail: bool,
+    nav_logical: f32,
+    rail_logical: f32,
     pane_logical: f32,
 ) -> Option<(i32, i32, i32, i32)> {
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -179,11 +190,15 @@ pub(crate) fn host_client_rect(
     } else {
         1.0
     };
-    let nav = (72.0 * scale).round() as i32;
+    let nav = if nav_logical.is_finite() && nav_logical > 0.0 {
+        (nav_logical * scale).round() as i32
+    } else {
+        0
+    };
     let title = (46.0 * scale).round() as i32;
     let status = (32.0 * scale).round() as i32;
-    let rail = if show_rail {
-        (48.0 * scale).round() as i32
+    let rail = if rail_logical.is_finite() && rail_logical > 0.0 {
+        (rail_logical * scale).round() as i32
     } else {
         0
     };
@@ -200,6 +215,58 @@ pub(crate) fn host_client_rect(
 }
 
 impl Desktop {
+    /// Reclaim Win32 keyboard focus from any embedded `WS_CHILD` plugin window when the user
+    /// clicks inside the RustCOM host UI (e.g. right-rail Search / Highlight / Bookmarks),
+    /// and notify visible plugin child windows so their GPUI inputs immediately deactivate.
+    #[cfg(windows)]
+    pub(crate) fn reclaim_host_focus(&self, window: &gpui::Window) {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
+            fn SetFocus(hwnd: HWND) -> HWND;
+        }
+        let Some(parent) = gpui_hwnd(window) else {
+            return;
+        };
+        let parent_hwnd = parent as HWND;
+        let visible_ids: Vec<String> = self
+            .plugins
+            .embedded_visible
+            .iter()
+            .filter_map(|(id, &vis)| vis.then(|| id.clone()))
+            .collect();
+        unsafe {
+            // Pulse-disable visible cross-process WS_CHILD windows so the Windows kernel
+            // synchronously strips hardware keyboard focus from the child process before
+            // SetFocus(parent_hwnd), then immediately re-enable so the child stays interactive.
+            for id in &visible_ids {
+                if let Some(&embedded) = self.plugins.embedded_windows.get(id) {
+                    EnableWindow(embedded.child as HWND, 0);
+                }
+            }
+            SetFocus(parent_hwnd);
+            for id in &visible_ids {
+                if let Some(&embedded) = self.plugins.embedded_windows.get(id) {
+                    EnableWindow(embedded.child as HWND, 1);
+                    let _ = PostMessageW(
+                        embedded.child as HWND,
+                        WM_ACTIVATE,
+                        WA_INACTIVE as usize,
+                        0,
+                    );
+                }
+                if let Some(host) = self.plugins.host.as_ref()
+                    && host.ui_running(id)
+                {
+                    let _ = host.ui_focus(id, false);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn reclaim_host_focus(&self, _window: &gpui::Window) {}
+
     /// Page rendered while a plugin-owned native window occupies the tab area.
     pub(super) fn embedded_plugin_view(
         &mut self,
@@ -267,16 +334,72 @@ impl Desktop {
         }
     }
 
+    fn embedded_highlights_for(&self, plugin: &Plugin) -> Vec<UiHighlightRule> {
+        if !plugin.inspector.iter().any(|cap| cap == "highlight") {
+            return Vec::new();
+        }
+        self.colors
+            .settings
+            .rules
+            .iter()
+            .filter(|rule| rule.enabled && !rule.pattern.is_empty())
+            .map(|rule| UiHighlightRule {
+                name: rule.name.clone(),
+                pattern: rule.pattern.clone(),
+                regex: rule.regex,
+                case_sensitive: !rule.ignore_case,
+                fg: rule.fg,
+                bg: rule.bg,
+                bold: rule.bold,
+                direction: rule.direction,
+            })
+            .collect()
+    }
+
+    pub(crate) fn embedded_search(
+        &self,
+        plugin_id: &str,
+        request: u64,
+        query: String,
+        regex: bool,
+        case_sensitive: bool,
+        direction: Option<bool>,
+    ) -> Result<(), String> {
+        let Some(host) = self.plugins.host.as_ref() else {
+            return Err("插件宿主未就绪".into());
+        };
+        if !host.ui_running(plugin_id) {
+            return Err("插件窗口尚未启动".into());
+        }
+        host.ui_search(plugin_id, request, query, regex, case_sensitive, direction)
+    }
+
+    pub(crate) fn embedded_navigate(&self, plugin_id: &str, target: String) -> Result<(), String> {
+        let Some(host) = self.plugins.host.as_ref() else {
+            return Err("插件宿主未就绪".into());
+        };
+        if !host.ui_running(plugin_id) {
+            return Err("插件窗口尚未启动".into());
+        }
+        host.ui_navigate(plugin_id, target)
+    }
+
     /// Build the generic host state pushed to an embedded plugin UI.
     pub(crate) fn embedded_host_state(&self, plugin: &Plugin) -> UiHostState {
+        let highlights = self.embedded_highlights_for(plugin);
+        let settings = self.resolved_plugin_settings(plugin);
+        let light = crate::appearance::is_light();
         if !Self::plugin_requires_serial(plugin) {
             return UiHostState {
-                theme: if crate::appearance::is_light() {
+                theme: if light {
                     UiThemeMode::Light
                 } else {
                     UiThemeMode::Dark
                 },
+                accent: None,
                 connection: None,
+                highlights,
+                settings,
             };
         }
         let info = self.plugin_port_info(plugin);
@@ -364,11 +487,12 @@ impl Desktop {
             uart::FlowControl::Software => UiFlowControl::Software,
         };
         UiHostState {
-            theme: if crate::appearance::is_light() {
+            theme: if light {
                 UiThemeMode::Light
             } else {
                 UiThemeMode::Dark
             },
+            accent: None,
             connection: Some(UiConnectionState {
                 connected: info.connected,
                 status,
@@ -390,7 +514,10 @@ impl Desktop {
                 can_control: !self.plugins.busy && !running,
                 shared_note,
                 options,
+                custom_bauds: self.custom_bauds.clone(),
             }),
+            highlights,
+            settings,
         }
     }
 
@@ -624,6 +751,89 @@ impl Desktop {
                 }
                 (true, String::new())
             }
+            UiHostAction::Bookmark {
+                target,
+                title,
+                preview,
+                meta,
+            } => {
+                let label = self
+                    .plugins
+                    .entries
+                    .iter()
+                    .find(|plugin| plugin.id == id)
+                    .map(|plugin| {
+                        plugin
+                            .tab
+                            .as_deref()
+                            .or(plugin.short_name.as_deref())
+                            .unwrap_or(&plugin.name)
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| id.to_string());
+                self.add_plugin_mark(
+                    id.to_string(),
+                    label,
+                    target,
+                    title,
+                    preview,
+                    meta,
+                );
+                (true, String::new())
+            }
+            UiHostAction::Focus => {
+                // Ignore stale Focus IPC if the user clicked inside the host more recently.
+                let host_newer = self
+                    .plugins
+                    .last_host_click
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(120));
+                if !host_newer {
+                    self.plugins.pending_host_blur = true;
+                }
+                (true, String::new())
+            }
+            UiHostAction::LogStart { session, ext } => {
+                if !plugin.capabilities.iter().any(|c| c == "logfs") {
+                    return (false, "插件未申请 logfs 日志权限".into());
+                }
+                match self.logfs.start(id, &session, ext.as_deref()) {
+                    Ok(path) => {
+                        if self.page == Page::History {
+                            self.refresh_history(cx);
+                        }
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        (true, name)
+                    }
+                    Err(err) => (false, format!("创建日志失败 · {err}")),
+                }
+            }
+            UiHostAction::LogWrite { session, content } => {
+                if !plugin.capabilities.iter().any(|c| c == "logfs") {
+                    return (false, "插件未申请 logfs 日志权限".into());
+                }
+                match self.logfs.write(id, &session, &content) {
+                    Ok(_) => (true, String::new()),
+                    Err(err) => (false, format!("写入日志失败 · {err}")),
+                }
+            }
+            UiHostAction::LogStop { session } => {
+                if !plugin.capabilities.iter().any(|c| c == "logfs") {
+                    return (false, "插件未申请 logfs 日志权限".into());
+                }
+                match self.logfs.stop(id, &session) {
+                    Ok(_) => {
+                        if self.page == Page::History {
+                            self.refresh_history(cx);
+                        }
+                        (true, "已停止记录".into())
+                    }
+                    Err(err) => (false, format!("关闭日志失败 · {err}")),
+                }
+            }
         }
     }
 
@@ -689,7 +899,8 @@ impl Desktop {
             let Some(rect) = host_client_rect(
                 parent,
                 window.scale_factor(),
-                !self.inspector.hidden,
+                self.nav_logical_width(),
+                self.rail_logical_width(),
                 pane,
             ) else {
                 return;

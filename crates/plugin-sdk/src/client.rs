@@ -654,5 +654,8 @@ fn request_kind(request: &Request) -> &'static str {
         Request::UiHostResult { .. } => "ui_host_result",
         Request::UiPanel { .. } => "ui_panel",
         Request::UiEvent { .. } => "ui_event",
+        Request::UiSearch { .. } => "ui_search",
+        Request::UiNavigate { .. } => "ui_navigate",
+        Request::UiFocus { .. } => "ui_focus",
     }
 }

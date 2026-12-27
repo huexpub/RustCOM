@@ -47,8 +47,13 @@ pub(super) struct Job {
     worker: JoinHandle<Result<String, String>>,
 }
 impl Job {
-    pub fn start(entry: Entry, task: Task, path: &Path) -> Result<Self, String> {
-        Self::start_with_ticket(None, entry, task, path, None)
+    pub fn start(
+        entry: Entry,
+        task: Task,
+        path: &Path,
+        settings_json: Option<String>,
+    ) -> Result<Self, String> {
+        Self::start_with_ticket(None, entry, task, path, None, settings_json)
     }
     pub fn start_with_ticket(
         pending: Option<(u64, bool, rustcom_core::Ticket)>,
@@ -56,6 +61,7 @@ impl Job {
         mut task: Task,
         path: &Path,
         ui_request: Option<u64>,
+        settings_json: Option<String>,
     ) -> Result<Self, String> {
         let generation = pending
             .as_ref()
@@ -69,6 +75,7 @@ impl Job {
         } else {
             "last-plugin.stderr.log".to_string()
         });
+        let app_dir = path.to_path_buf();
         let worker = std::thread::Builder::new()
             .name(format!("plugin-{id}"))
             .spawn(move || {
@@ -96,7 +103,7 @@ impl Job {
                         };
                         *binding = Some((generation, demo, transaction));
                     }
-                    process::execute(entry, task, tx, stop, log).await
+                    process::execute(entry, task, tx, stop, log, settings_json, app_dir).await
                 })
             })
             .map_err(error)?;

@@ -7,3 +7,6 @@
 [submodule "private/plugins/rustcom_plugin_espfs"]
 	path = private/plugins/rustcom_plugin_espfs
 	url = git@git.lotenall.com:rustcom/rustcom_plugin_espfs.git
+[submodule "private/plugins/rustcom_plugin_mqtt"]
+	path = private/plugins/rustcom_plugin_mqtt
+	url = git@git.lotenall.com:rust/rustcom_plugin_mqtt.git

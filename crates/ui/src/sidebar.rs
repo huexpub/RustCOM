@@ -217,44 +217,80 @@ impl Desktop {
             .border_1()
             .border_color(rgb(LINE))
             .flex_shrink_0();
-        for (row_idx, chunk) in BAUD.chunks(4).enumerate() {
+        let all_bauds = self.all_bauds();
+        let mut items: Vec<Option<u32>> = all_bauds.into_iter().map(Some).collect();
+        items.push(None); // Trailing "+ 自定义" shortcut button
+        for (row_idx, chunk) in items.chunks(4).enumerate() {
             let mut r = row().w_full().gap(px(2.));
-            for (col_idx, &baud) in chunk.iter().enumerate() {
+            for (col_idx, item) in chunk.iter().enumerate() {
                 let i = row_idx * 4 + col_idx;
-                let selected = baud == self.config.baud;
-                r = r.child(
-                    row()
-                        .id(("rate", i))
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(25.))
-                        .justify_center()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .font_family("Consolas")
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .bg(rgb(if selected { 0x2b4028 } else { BG }))
-                        .text_color(rgb(if selected { GREEN } else { TEXT }))
-                        .when(!selected, |d| {
-                            d.hover(|h| h.bg(rgb(0x222832)).text_color(rgb(TEXT)))
-                        })
-                        .child(baud.to_string())
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if !s.active() {
-                                s.config.baud = baud;
-                                s.save_local();
-                                s.message.clear();
-                            } else {
-                                s.message = "请先断开再修改串口参数".into();
-                            }
-                            cx.notify();
-                        })),
-                );
+                match *item {
+                    Some(baud) => {
+                        let selected = baud == self.config.baud;
+                        r = r.child(
+                            row()
+                                .id(("rate", i))
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(25.))
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .font_family("Consolas")
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .bg(rgb(if selected { 0x2b4028 } else { BG }))
+                                .text_color(rgb(if selected { GREEN } else { TEXT }))
+                                .when(!selected, |d| {
+                                    d.hover(|h| h.bg(rgb(0x222832)).text_color(rgb(TEXT)))
+                                })
+                                .child(baud.to_string())
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if !s.active() {
+                                        s.config.baud = baud;
+                                        s.save_local();
+                                        s.message.clear();
+                                    } else {
+                                        s.message = "请先断开再修改串口参数".into();
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    None => {
+                        r = r.child(
+                            row()
+                                .id("rate-custom-add")
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(25.))
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .bg(rgb(BG))
+                                .text_color(rgb(DIM))
+                                .hover(|h| h.bg(rgb(0x222832)).text_color(rgb(GREEN)))
+                                .child("+ 自定义")
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.custom_baud_error = None;
+                                    s.custom_baud_modal = true;
+                                    s.custom_baud_input.update(cx, |inp, cx| {
+                                        inp.set_value("", window, cx);
+                                        inp.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+            }
+            for _ in chunk.len()..4 {
+                r = r.child(div().flex_1().min_w_0().h(px(25.)));
             }
             baud_grid = baud_grid.child(r);
         }

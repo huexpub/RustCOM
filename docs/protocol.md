@@ -385,20 +385,33 @@ Schema v1 嵌套最多 8 层、节点最多 256 个、容器子项最多 64 个�
   - `close_port`：关闭或释放插件自己的固定端口租约；若端口同时被串口页或其他插件共享，只移除当前插件的租约。
   - `reconnect_port`：重新连接插件已租用的固定端口。
   - `toggle_observer`、`cancel_command`：切换只读观察或取消当前命令。
-  - `notify { message, tone? }`：向 RustCOM 右侧统一通知中心推送消息（最多 240 字符，`tone` 可选 `neutral` / `muted` / `info` / `success` / `warning` / `danger`），宿主自动带上插件名并弹出右上角轻量气泡与未读角标；插件无需自行实现重复的通知条。
+  - `notify { message, tone?, speak? }`：向 RustCOM 右侧统一通知中心推送消息（最多 240 字符，`tone` 可选 `neutral` / `muted` / `info` / `success` / `warning` / `danger`），宿主自动带上插件名并弹出右上角轻量气泡与未读角标；携带非空 `speak` 时，宿主自动路由到已启用的 `tts.speak` 内生服务插件播报（未安装/未启用时静默回退 Windows 系统提示音）。
+  - `bookmark { target, title, preview?, meta? }`：向 RustCOM 右侧全局「书签」面板添加书签条目（`target` 与 `title` 非空且不超过 256 字符）；用户点击书签「定位」时宿主自动切回对应 Tab 并下发 `ui_navigate`。
+  - `focus`：通知宿主单焦点仲裁器“用户刚刚点击了该插件窗口”，宿主立即对其自身输入框执行延迟失焦（受 120ms 点击时间戳保护）。
+  - `log_start { session, ext? }` / `log_write { session, content }` / `log_stop { session }`（需在 `capabilities` 中声明 `"logfs"`）：向宿主统一日志服务（`logfs`）开启、追加写入（单次最多 32 KiB）与关闭日志文件，宿主托管保存至 `history/plugins/<plugin_id>/` 并自动在左侧「历史」页对应 Tab 中列出管理；`ext` 仅允许 `log`、`jsonl`、`txt`、`csv`。
+- 清单支持通过 `"inspector": ["notice", "search", "bookmark", "highlight"]`（仅限声明了 `tab` 的插件）接入宿主右侧统一工具栏，对应新增消息：
+  - `ui_host_state.state.highlights`（`UiHighlightRule[]`）：当插件声明 `"highlight"` 时，宿主在启动及每次修改全局高亮规则时自动同步已启用规则（`name`、`pattern`、`regex`、`case_sensitive`、`fg`、`bg`、`bold`、`direction`）。
+  - `ui_host_state.state.settings`（`Record<string, string>`）：当插件在 `manifest.settings` 中声明了全局设置项时，宿主自动同步合并默认值与用户修改后的配置；同时所有插件子进程启动时都会通过环境变量 `RUSTCOM_PLUGIN_SETTINGS` 收到同一份 JSON 配置。
+  - `ui_host_state.state.connection.custom_bauds`（`u32[]`）：用户在「全局设置 → 串口设置 → 波特率」中添加的自定义波特率列表。
+  - `ui_search { id, request, query, regex?, case_sensitive?, direction? }`（宿主 → 插件）：右侧「搜索」面板提交检索；插件回复 `ui_search_result { request, total, hits, error? }`（`hits` 最多 100 条，每条含 `target`、`title`、`snippet`、`meta`）。
+  - `ui_navigate { id, target }`（宿主 → 插件）：用户点击右栏搜索命中项或全局书签「定位」时下发，由插件自行展开节点并高亮目标记录。
+  - `ui_focus { id, focused }`（宿主 → 插件）：宿主单焦点仲裁通知；`focused: false` 时插件在确认本地无更新点击后，交还 Win32 焦点并延迟调用 `window.blur(cx)`。
 - 插件窗口的布局与内部控件完全由插件进程决定；宿主只限制整体显示区域（排除标题栏、左侧导航、状态栏、右栏与已打开侧面板）。
 
 ```jsonl
-{"type":"hello","api":7,"plugin":"com.example.window"}
-{"type":"ready","api":7,"plugin":"com.example.window"}
+{"type":"hello","api":8,"plugin":"com.example.window"}
+{"type":"ready","api":8,"plugin":"com.example.window"}
 {"type":"ui_window_init","id":1,"session":1}
 {"type":"ui_window","id":1,"handle":123456}
 {"type":"result","id":1,"output":"ready"}
-{"type":"ui_host_state","id":2,"state":{"theme":"dark","connection":{"connected":true,"status":"已连接","tone":"success","port":"COM3","label":"COM3","baud":115200,"data_bits":"eight","parity":"none","stop_bits":"one","flow_control":"none","follow":true,"leased":false,"demo":false,"generation":3,"observing":false,"can_observe":true,"running":false,"can_control":true,"options":[{"port":"COM3","label":"COM3","demo":false,"selected":false}]}}}
-{"type":"ui_host_action","request":5,"action":{"type":"configure_port","port":"COM3","baud":9600,"data_bits":"eight","parity":"none","stop_bits":"one","flow_control":"none","open":true}}
-{"type":"ui_command","request":1,"command":"query","input":"{}"}
-{"type":"ui_panel","id":3,"panel":{"title":"状态","rows":[["版本","1.0"]],"logs":["TX 01"],"notes":[]}}
-{"type":"ui_command_result","id":4,"request":1,"ok":true,"output":"完成"}
+{"type":"ui_host_state","id":2,"state":{"theme":"dark","highlights":[{"name":"错误","pattern":"ERR","fg":16746889,"bold":true}]}}
+{"type":"ui_host_action","request":5,"action":{"type":"notify","message":"烧录完成","tone":"success","speak":"烧录完成"}}
+{"type":"ui_host_action","request":6,"action":{"type":"bookmark","target":"msg:42:device/status","title":"device/status","preview":"{\"ok\":true}","meta":"RX · 12:00:01 · Q0 · 11 B"}}
+{"type":"ui_host_action","request":7,"action":{"type":"focus"}}
+{"type":"ui_search","id":3,"request":1,"query":"status","regex":false,"case_sensitive":false}
+{"type":"ui_search_result","request":1,"total":1,"hits":[{"target":"msg:42:device/status","title":"device/status","snippet":"{\"ok\":true}","meta":"RX · 12:00:01 · Q0 · 11 B"}]}
+{"type":"ui_navigate","id":4,"target":"msg:42:device/status"}
+{"type":"ui_focus","id":5,"focused":false}
 ```
 
 ## 错误处理

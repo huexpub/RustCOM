@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "example.webview",
+  "name": "WebView 示例插件",
+  "description": "基于 Windows WebView2 的嵌入式窗口插件最小模板。",
+  "short_name": "WebView",
+  "icon_svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18\"/></svg>",
+  "tab": "WebView",
+  "version": "0.1.0",
+  "api_min": 8,
+  "api_max": 8,
+  "entry": "rustcom-webview-demo.exe",
+  "ui_presentation": "embedded_window",
+  "capabilities": ["command", "ui", "ui.embedded"],
+  "commands": [
+    { "id": "status", "title": "插件状态", "serial": false }
+  ]
+}

@@ -66,6 +66,17 @@ impl Index {
     }
 }
 
+#[derive(Default, Clone)]
+pub(super) struct PluginSearchState {
+    pub(super) request: u64,
+    pub(super) pattern: String,
+    pub(super) loading: bool,
+    pub(super) total: usize,
+    pub(super) hits: Vec<rustcom_plugin_host::UiSearchHit>,
+    pub(super) error: Option<String>,
+    pub(super) selected: Option<usize>,
+}
+
 pub(super) struct Find {
     pub(super) input: Entity<InputState>,
     pub(super) query: Option<Search>,
@@ -78,13 +89,15 @@ pub(super) struct Find {
     pub(super) current: Option<Anchor>,
     pub(super) rows: Vec<Row>,
     pub(super) scroll: ListState,
+    pub(super) plugin_search_seq: u64,
+    pub(super) plugin_results: HashMap<String, PluginSearchState>,
 }
 impl Find {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入搜索内容，按 Enter 查找"));
         cx.subscribe(&input, |s, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) && s.page == Page::Terminal {
+            if matches!(event, InputEvent::PressEnter { .. }) {
                 s.submit_find(cx);
                 cx.notify();
             }
@@ -102,7 +115,28 @@ impl Find {
             current: None,
             rows: Vec::new(),
             scroll: ListState::new(0, ListAlignment::Top, px(400.)),
+            plugin_search_seq: 0,
+            plugin_results: HashMap::new(),
         }
+    }
+
+    pub(super) fn apply_plugin_result(
+        &mut self,
+        plugin: String,
+        request: u64,
+        total: usize,
+        hits: Vec<rustcom_plugin_host::UiSearchHit>,
+        error: Option<String>,
+    ) {
+        let entry = self.plugin_results.entry(plugin).or_default();
+        if entry.request != request {
+            return;
+        }
+        entry.loading = false;
+        entry.total = total;
+        entry.selected = if hits.is_empty() { None } else { Some(0) };
+        entry.hits = hits;
+        entry.error = error;
     }
     pub(super) fn reset(&mut self) {
         self.current = None;
@@ -159,7 +193,60 @@ impl Desktop {
     }
     pub(super) fn submit_find(&mut self, cx: &Context<Self>) {
         let pattern = self.find.input.read(cx).value().to_string();
-        self.search_for(pattern);
+        match self.page.clone() {
+            Page::Terminal => self.search_for(pattern),
+            Page::Plugin(id) => self.search_plugin(id, pattern),
+            _ => {}
+        }
+    }
+
+    pub(super) fn search_plugin(&mut self, plugin_id: String, pattern: String) {
+        let regex = self.find.regex;
+        let case = self.find.case;
+        let dir = self.find.dir;
+        self.find.plugin_search_seq = self.find.plugin_search_seq.saturating_add(1);
+        let req = self.find.plugin_search_seq;
+        if pattern.trim().is_empty() {
+            self.find.plugin_results.remove(&plugin_id);
+            let _ = self.embedded_search(&plugin_id, req, String::new(), regex, case, dir);
+            return;
+        }
+        let state = PluginSearchState {
+            request: req,
+            pattern: pattern.clone(),
+            loading: true,
+            total: 0,
+            hits: Vec::new(),
+            error: None,
+            selected: None,
+        };
+        self.find.plugin_results.insert(plugin_id.clone(), state);
+        if let Err(err) = self.embedded_search(&plugin_id, req, pattern, regex, case, dir)
+            && let Some(entry) = self.find.plugin_results.get_mut(&plugin_id)
+        {
+            entry.loading = false;
+            entry.error = Some(err);
+        }
+    }
+
+    fn move_plugin_hit(&mut self, plugin_id: String, next: bool, cx: &mut Context<Self>) {
+        let target = {
+            let Some(entry) = self.find.plugin_results.get_mut(&plugin_id) else {
+                return;
+            };
+            let n = entry.hits.len();
+            if n == 0 {
+                return;
+            }
+            let idx = match entry.selected {
+                Some(i) if next => (i + 1) % n,
+                Some(i) => (i + n - 1) % n,
+                None => 0,
+            };
+            entry.selected = Some(idx);
+            entry.hits[idx].target.clone()
+        };
+        self.navigate_plugin_target(plugin_id, target, cx);
     }
     pub(super) fn search_for(&mut self, pattern: String) {
         let f = &mut self.find;
@@ -252,6 +339,9 @@ impl Desktop {
         });
     }
     pub(super) fn find_panel(&self, cx: &Context<Self>) -> Div {
+        if let Page::Plugin(plugin_id) = &self.page {
+            return self.plugin_find_panel(plugin_id.clone(), cx);
+        }
         let f = &self.find;
         let index = &self.colors.index;
         let hits = &index.hits;
@@ -406,8 +496,162 @@ impl Desktop {
                     .hover(|d| d.bg(rgb(LINE)))
                     .child(muted(format!("{}  ·  #{}  第 {} 行", i + 1, seq, line + 1)))
                     .child(div().truncate().child(snippet))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        w.blur(cx);
                         s.go_hit(a);
+                        cx.notify();
+                    })),
+            );
+        }
+        pane
+    }
+
+    fn plugin_find_panel(&self, plugin_id: String, cx: &Context<Self>) -> Div {
+        let f = &self.find;
+        let state = f.plugin_results.get(&plugin_id);
+        let mut dirs = row().gap_1();
+        for (label, dir) in [("全部", None), ("RX", Some(true)), ("TX", Some(false))] {
+            dirs = dirs.child(Self::segment(
+                cx,
+                SharedString::from(format!("pfind-dir-{label}")),
+                label,
+                f.dir == dir,
+                true,
+                move |s, _, cx| {
+                    s.find.dir = dir;
+                    s.submit_find(cx);
+                },
+            ));
+        }
+        let clear_id = plugin_id.clone();
+        let mut pane = col()
+            .gap_2()
+            .child(muted("搜索当前插件内容 · Enter 查找"))
+            .child(Input::new(&f.input))
+            .child(
+                row()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(Self::segment(
+                        cx,
+                        "pfind-case",
+                        "区分大小写",
+                        f.case,
+                        true,
+                        |s, _, cx| {
+                            s.find.case ^= true;
+                            s.submit_find(cx);
+                        },
+                    ))
+                    .child(Self::segment(
+                        cx,
+                        "pfind-regex",
+                        "正则",
+                        f.regex,
+                        true,
+                        |s, _, cx| {
+                            s.find.regex ^= true;
+                            s.submit_find(cx);
+                        },
+                    )),
+            )
+            .child(dirs)
+            .child(
+                row()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(Self::segment(
+                        cx,
+                        "pfind-go",
+                        "查找",
+                        true,
+                        true,
+                        |s, _, cx| s.submit_find(cx),
+                    ))
+                    .child(Self::segment(
+                        cx,
+                        "pfind-reset",
+                        "清除",
+                        false,
+                        true,
+                        move |s, w, cx| {
+                            s.find.input.update(cx, |i, cx| i.set_value("", w, cx));
+                            s.search_plugin(clear_id.clone(), String::new());
+                        },
+                    )),
+            );
+        let Some(state) = state else {
+            return pane.child(muted("支持搜索主题名与消息正文，点击结果自动定位。"));
+        };
+        if let Some(error) = &state.error {
+            pane = pane.child(muted(error.clone()).text_color(rgb(0xff8989)));
+        }
+        if state.loading {
+            return pane.child(muted(format!("正在搜索「{}」…", state.pattern)));
+        }
+        let prev_id = plugin_id.clone();
+        let next_id = plugin_id.clone();
+        pane = pane
+            .child(div().truncate().child(format!("当前搜索  {}", state.pattern)))
+            .child(muted(format!(
+                "命中 {} 条（展示前 {} 条）",
+                state.total,
+                state.hits.len()
+            )))
+            .child(
+                row()
+                    .gap_1()
+                    .child(Self::segment(
+                        cx,
+                        "pfind-prev",
+                        "上一个",
+                        false,
+                        !state.hits.is_empty(),
+                        move |s, _, cx| s.move_plugin_hit(prev_id.clone(), false, cx),
+                    ))
+                    .child(Self::segment(
+                        cx,
+                        "pfind-next",
+                        "下一个",
+                        false,
+                        !state.hits.is_empty(),
+                        move |s, _, cx| s.move_plugin_hit(next_id.clone(), true, cx),
+                    )),
+            );
+        for (i, hit) in state.hits.iter().enumerate() {
+            let pid = plugin_id.clone();
+            let target = hit.target.clone();
+            let active = state.selected == Some(i);
+            pane = pane.child(
+                col()
+                    .id(("plugin-hit", i))
+                    .p_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgb(if active { 0x34472e } else { BG }))
+                    .hover(|d| d.bg(rgb(LINE)))
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(muted(format!("#{}", i + 1)))
+                            .when(!hit.meta.is_empty(), |d| d.child(muted(hit.meta.clone()))),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_color(rgb(BLUE))
+                            .truncate()
+                            .child(hit.title.clone()),
+                    )
+                    .when(!hit.snippet.is_empty(), |d| {
+                        d.child(div().truncate().child(hit.snippet.clone()))
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        w.blur(cx);
+                        if let Some(entry) = s.find.plugin_results.get_mut(&pid) {
+                            entry.selected = Some(i);
+                        }
+                        s.navigate_plugin_target(pid.clone(), target.clone(), cx);
                         cx.notify();
                     })),
             );

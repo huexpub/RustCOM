@@ -797,3 +797,97 @@ $env:RUSTCOM_PUBLISHER_KEY = $public
 
 1. **提供服务（如 TTS 插件）**：在 `plugin.json` 中声明 `"services": ["tts.speak"]`，并提供离线命令 `{"id": "speak", "title": "语音播报", "serial": false}`（`input` 为待朗读的纯文本）。只要插件在「插件管理」中处于**已启用**状态，宿主即可随时后台调用，**无需连接串口或激活串口扩展**。
 2. **消费服务（任意嵌入式插件）**：发送 `UiHostAction::Notify { message, tone, speak: Some("烧录成功") }` 时，宿主会先推送右侧通知，再自动查找已启用的 `tts.speak` 插件朗读 `speak` 短语；若未安装或未启用 TTS 插件，则静默兜底播放 Windows 系统提示音（按 `tone` 区分成功/警告/错误音调）。
+
+## 14. 统一工作台右栏能力（`inspector`）与插件角色定位
+
+RustCOM 右侧工具栏（通知、搜索、扩展、运行、高亮、书签）由宿主工作台统一维护，不再绑定到单一的串口页。内置的「串口」页只是默认激活且不可卸载的核心工作台页面之一；外部插件按自身定位分为两类：
+
+1. **工作台页面插件（声明了 `tab`）**：可在 `plugin.json` 中声明 `"inspector"` 数组，按需接入宿主右栏能力：
+   ```json
+   {
+     "tab": "MQTT",
+     "inspector": ["notice", "search", "bookmark", "highlight"]
+   }
+   ```
+   - `"notice"`：通知中心（所有页面默认可用，可省略或显式声明）。
+   - `"search"`：接入右栏「搜索」面板。宿主发送 `Request::UiSearch { request, query, regex, case_sensitive, direction }`，插件返回 `Response::UiSearchResult { request, total, hits, error }`；用户点击搜索结果或上一条/下一条时，宿主发送 `Request::UiNavigate { target }`。
+   - `"bookmark"`：接入右栏全局「书签」面板。插件在消息/记录卡片上触发 `UiHostAction::Bookmark { target, title, preview, meta }`，宿主纳入全局书签列表；用户点击「定位」时自动切回该插件 Tab 并发送 `Request::UiNavigate { target }`。
+   - `"highlight"`：接入右栏「高亮」面板。宿主在启动及用户修改全局高亮规则时，自动通过 `UiHostState.highlights` 推送已启用的 `UiHighlightRule` 列表，插件渲染文本时直接按规则着色。
+2. **内生服务 / 扩展插件（未声明 `tab`）**：如 `TTS`，没有独立左侧页面，也不允许声明 `inspector` 右栏能力；通过 `services`（如 `"tts.speak"`）作为基础服务供宿主通知与所有页面随时调用，并可同时通过 `serial_extensions` 附着在串口页右栏「扩展」中提供规则配置。
+
+## 15. 嵌入式插件（`embedded_window`）焦点仲裁、输入框与交互规范
+
+由于嵌入式插件运行在独立进程并通过 Windows `SetParent(WS_CHILD)` 挂载到主窗口，为避免与 RustCOM 宿主右栏（搜索、高亮、书签）产生双焦点或快捷键落错窗口，所有嵌入式 GPUI 插件必须遵循以下统一协作规范：
+
+### 15.1 双向单焦点仲裁（必须实现）
+
+1. **宿主回收焦点时（插件主动失焦并交还硬件焦点）**：
+   - 宿主在点击主窗口或右栏面板时，会对可见插件子窗口执行 `EnableWindow(child, 0) → SetFocus(parent) → EnableWindow(child, 1)` 脉冲剥夺硬件焦点，并下发 `WM_ACTIVATE(WA_INACTIVE)` 与 `Request::UiFocus { focused: false }`。
+   - 插件收到 `Request::UiFocus { focused: false }` 时，先检查 `last_local_click`（若 120ms 内本插件刚刚被点击，则忽略过期失焦消息），否则标记 `pending_blur = true`；在 `render()` 顶部调用 `release_native_focus(hwnd)`（若 `GetFocus() == hwnd` 则 `SetFocus(GetParent(hwnd))`）并通过 **`window.defer(cx, |window, cx| window.blur(cx))`** 在帧外延迟执行失焦（确保 GPUI 派发 `InputState::on_blur` 并立刻停掉闪烁光标）。
+   - 同时注册 `cx.observe_window_activation(window, |s, window, cx| ...)`，窗口失活时立即 `release_native_focus(s.hwnd)` + `window.blur(cx)`。
+2. **插件获取焦点时（通知宿主失焦）**：
+   - 在插件根容器的 `capture_any_mouse_down` 中：记录 `last_local_click = Some(Instant::now())`，清除 `pending_blur = false`，调用 `focus_native_window(hwnd)`（仅在 `GetFocus() != hwnd` 时调用 `SetFocus(hwnd)` + 异步 `PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0)`；**禁止**调用 `SendMessageW` 同步重入，也**禁止**调用 `AttachThreadInput(..., FALSE)` 破坏 `SetParent` 内置的队列关联），并立即向宿主发送 `UiHostAction::Focus`。
+   - 宿主收到 `UiHostAction::Focus` 后（同样受 120ms `last_host_click` 防乱序保护），通过 `window.defer` 延迟调用 `window.blur(cx)` 使宿主右侧输入框失焦。
+3. **点击插件内空白区域失焦**：
+   - 在插件根容器挂载 `on_mouse_down(MouseButton::Left, ...)`：当 `!window.default_prevented()` 时调用 `window.blur(cx); cx.notify();`，避免光标一直停留在上一个输入框。
+
+### 15.2 GPUI `.occlude()` 模态遮罩必查项
+
+- 在 GPUI 中，`.occlude()` 会遮挡背后祖先元素的 hitbox，导致根容器的 `capture_any_mouse_down` 与 `on_mouse_down` **在遮罩区域内完全不会触发**。
+- 因此，插件中**凡是带 `.occlude()` 的模态窗/浮层**（尤其是内部含输入框的弹窗），必须在遮罩自身单独挂载 `capture_any_mouse_down`（拦截右键 + 焦点仲裁）与 `on_mouse_down`（空白处失焦）。
+
+### 15.3 统一视觉与右键约定
+
+- **输入框聚焦样式**：禁止使用刺眼的绿色外框着色；边框统一保持常规 `Border`，聚焦时仅微调输入框背景色（Dark 模式 `#101317 → #1b222c`，Light 模式 `#ffffff → #f0f6ff`）。
+- **禁用默认右键菜单**：RustCOM 工具工作台不建议在输入框和界面中弹出默认右键菜单；宿主及所有插件均应在根容器与 `.occlude()` 遮罩的 `capture_any_mouse_down` 中拦截 `MouseButton::Right` 并调用 `cx.stop_propagation()`。
+- **只读长文本局部复制**：需要支持用户拖选复制局部内容的消息正文（如 JSON / HEX / 报文详情），推荐使用无边框的 `Textarea::new(&state).readonly(true).appearance(false).bordered(false)`。
+
+## 16. 统一文件日志服务（`logfs`）
+
+左侧「历史」页是 RustCOM 的统一日志文件管理中心（`logfs`）。内置「串口」默认接入 `logfs`，并在开启「记录」时持续写入；外部插件若需要将运行记录、收发历史或主题报文持久化并纳入「历史」页统一管理，只需声明 `"logfs"` 能力：
+
+1. **在 `plugin.json` 中声明能力**：
+   ```json
+   {
+     "capabilities": ["command", "ui", "ui.embedded", "logfs"]
+   }
+   ```
+   - 宿主会在左侧「历史」页顶部以类似「全局设置」的下划线 Tab 栏自动为该插件生成专属 Tab（紧跟在「串口」之后），支持列表查看、内联预览、外部打开、打开目录与删除归档。
+2. **通过 `UiHostAction` 写入日志**（宿主自动负责目录创建、文件名时间缀与安全清洗，插件无需自行管理磁盘路径）：
+   - `UiHostAction::LogStart { session, ext }`：创建新日志文件到 `%LOCALAPPDATA%\RustCOM\history\plugins\<plugin_id>\<YYYYMMDD-HHMMSS>-<session>.<ext>`（`ext` 支持 `"log"` 默认 / `"jsonl"` / `"txt"` / `"csv"`）。
+   - `UiHostAction::LogWrite { session, content }`：追加写入文本（单条不超过 32 KiB；若该 `session` 尚未打开则自动创建 `.log` 文件）。
+   - `UiHostAction::LogStop { session }`：刷新缓冲区并关闭日志文件（写入中的文件在「历史」页会显示绿色「记录中 / 写入中」标记且禁止误删）。
+
+## 17. 全局声明式插件设置（`manifest.settings` 与 `settings_title`）
+
+插件配置推荐按性质分层：强业务结构与复杂列表留在插件自有 UI 并保存在 `plugin-data/<plugin_id>/`；而**全局默认偏好、开关、数值及无 Tab 内生服务插件（如 TTS）的基础参数**，可在 `plugin.json` 中通过 `settings` 与可选的 `settings_title`（最多 16 字符，缺省为 `<短名称>设置`）声明。
+
+在 RustCOM 的工作台架构下，全局设置顶栏采用平行 Tab 布局：`串口设置` → 各已启用插件的全局设置 Tab（按标题字母序排列）→ `外观` → `更新中心`（框架本体设定锁定在最后），并支持顶部跨分类实时搜索；插件设置项直接平铺在主画布上并以 `1px` 分割线区隔，不套额外卡片外框：
+
+```json
+{
+  "settings_title": "TTS配置",
+  "settings": [
+    {
+      "id": "rate",
+      "label": "全局语速",
+      "description": "所有插件通过 notify.speak 播报时的语速（-10 ~ 10）。",
+      "kind": "int",
+      "default": "0",
+      "min": -10,
+      "max": 10
+    },
+    {
+      "id": "notify_enabled",
+      "label": "响应通知语音播报",
+      "kind": "bool",
+      "default": "true"
+    }
+  ]
+}
+```
+
+- **支持的控件类型（`kind`）**：`bool`（`"true"` / `"false"`）、`int`（可选 `min` / `max`）、`select`（提供 `options: [{ value, label }]`）、`string`（单个插件最多声明 24 项）。
+- **宿主下发方式**：
+  1. **环境变量 `RUSTCOM_PLUGIN_SETTINGS`**：宿主启动任意命令、服务（如 `tts.speak`）、观察进程或嵌入式 UI 时，均会注入合并默认值后的紧凑 JSON 对象（如 `{"rate":"2","volume":"100","notify_enabled":"true"}`），无 Tab 插件无需额外 IPC 即可读取。
+  2. **实时推送 `UiHostState.settings`**：嵌入式 UI 插件除启动环境变量外，用户在「全局设置」修改参数时还会实时收到新的 `UiHostState.settings` 键值表。

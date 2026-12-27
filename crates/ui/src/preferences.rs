@@ -32,6 +32,15 @@ pub(super) struct Preferences {
     pub(super) auto_updates: bool,
     pub(super) record_default: bool,
     pub(super) appearance: appearance::Mode,
+    #[serde(default)]
+    pub(super) plugin_nav_order: Vec<String>,
+    #[serde(default)]
+    pub(super) icon_only_menu: bool,
+    #[serde(default)]
+    pub(super) custom_bauds: Vec<u32>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) plugin_settings:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 fn default_tx_height() -> f32 {
@@ -59,6 +68,10 @@ impl Default for Preferences {
             auto_updates: true,
             record_default: false,
             appearance: Default::default(),
+            plugin_nav_order: Vec::new(),
+            icon_only_menu: false,
+            custom_bauds: Vec::new(),
+            plugin_settings: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -105,6 +118,24 @@ fn read(path: &Path) -> io::Result<Preferences> {
     prefs
         .profiles
         .retain(|name, config| !name.trim().is_empty() && *name == config.port && config.baud != 0);
+    let mut seen_nav = std::collections::HashSet::new();
+    prefs.plugin_nav_order.retain(|id| {
+        let trimmed = id.trim();
+        !trimmed.is_empty() && trimmed.len() <= 64 && seen_nav.insert(id.clone())
+    });
+    prefs.plugin_nav_order.truncate(64);
+    prefs
+        .custom_bauds
+        .retain(|b| (50..=4_000_000).contains(b) && !BAUD.contains(b));
+    prefs.custom_bauds.sort_unstable();
+    prefs.custom_bauds.dedup();
+    prefs.custom_bauds.truncate(32);
+    prefs.plugin_settings.retain(|pid, map| {
+        !pid.trim().is_empty() && pid.len() <= 64 && {
+            map.retain(|k, v| !k.trim().is_empty() && k.len() <= 64 && v.len() <= 512);
+            !map.is_empty()
+        }
+    });
     Ok(prefs)
 }
 
@@ -208,6 +239,10 @@ impl Desktop {
             auto_updates: self.updates.automatic,
             record_default: self.record_default,
             appearance: self.appearance,
+            plugin_nav_order: self.plugin_nav_order.clone(),
+            icon_only_menu: self.icon_only_menu,
+            custom_bauds: self.custom_bauds.clone(),
+            plugin_settings: self.plugin_settings.clone(),
         };
         if prefs != self.preferences.saved {
             if let Err(error) = write(path, &prefs) {
@@ -269,6 +304,10 @@ mod tests {
             auto_updates: false,
             record_default: true,
             appearance: appearance::Mode::Light,
+            plugin_nav_order: vec!["rustcom.mqtt".into(), "rustcom.espfs".into()],
+            icon_only_menu: true,
+            custom_bauds: vec![250_000],
+            plugin_settings: std::collections::BTreeMap::new(),
         };
         write(&path, &prefs).unwrap();
         assert_eq!(read(&path).unwrap(), prefs);

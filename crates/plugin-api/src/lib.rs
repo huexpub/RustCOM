@@ -107,6 +107,41 @@ fn is_schema(value: &UiPresentation) -> bool {
     matches!(value, UiPresentation::Schema)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingKind {
+    Bool,
+    Int,
+    Select,
+    String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// Declarative global setting exposed by a plugin in RustCOM's Global Settings page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub kind: SettingKind,
+    #[serde(default)]
+    pub default: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SettingOption>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -135,6 +170,16 @@ pub struct Manifest {
     /// Optional host-routed utility services provided by this plugin (e.g. `"tts.speak"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<String>,
+    /// Optional right-rail inspector tools supported by this plugin's dedicated tab
+    /// (e.g. `"notice"`, `"search"`, `"bookmark"`, `"highlight"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inspector: Vec<String>,
+    /// Optional declarative global settings rendered and persisted by RustCOM's Global Settings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<SettingSpec>,
+    /// Optional tab title shown in Global Settings when `settings` is non-empty (up to 16 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_title: Option<String>,
     pub commands: Vec<Command>,
     /// Ordered page sections. Commands with `group` must reference a declared title.
     #[serde(default)]
@@ -270,6 +315,10 @@ impl Manifest {
                 .tab
                 .as_deref()
                 .is_some_and(|s| !label(s) || s.trim().chars().count() > 12)
+            || self
+                .settings_title
+                .as_deref()
+                .is_some_and(|s| !label(s) || s.trim().chars().count() > 16)
         {
             return Err("无效的插件 ID、名称、短名称、图标、tab 或版本".into());
         }
@@ -294,6 +343,7 @@ impl Manifest {
                     "ui" => self.protocol() >= 7,
                     "ui.runtime" => self.protocol() >= 7 && self.allows("ui"),
                     "ui.embedded" => self.protocol() >= 7 && self.allows("ui"),
+                    "logfs" => true,
                     _ => false,
                 }
         }) || self.allows("command") == self.commands.is_empty()
@@ -319,6 +369,81 @@ impl Manifest {
                         }
                     }
                     _ => return Err(format!("不支持的插件服务声明: {service}")),
+                }
+            }
+        }
+        if !self.inspector.is_empty() {
+            if self.tab.is_none() {
+                return Err("未声明独立 tab 的插件不能声明 inspector 右栏能力".into());
+            }
+            if self.inspector.len() > 8 {
+                return Err("inspector 右栏能力声明过多".into());
+            }
+            let mut seen = HashSet::new();
+            for tool in &self.inspector {
+                if !seen.insert(tool) {
+                    return Err("inspector 右栏能力声明重复".into());
+                }
+                match tool.as_str() {
+                    "notice" | "search" | "bookmark" | "highlight" | "extensions" | "runtime" => {}
+                    _ => return Err(format!("不支持的 inspector 右栏能力: {tool}")),
+                }
+            }
+        }
+        if !self.settings.is_empty() {
+            if self.settings.len() > 24 {
+                return Err("全局设置项过多（最多 24 项）".into());
+            }
+            let mut seen_settings = HashSet::new();
+            for spec in &self.settings {
+                if !identifier(&spec.id)
+                    || !seen_settings.insert(&spec.id)
+                    || !label(&spec.label)
+                    || !text_ok(&spec.description, 256)
+                    || !text_ok(&spec.default, 512)
+                {
+                    return Err("全局设置项 ID、标签、说明或默认值无效，或 ID 重复".into());
+                }
+                match spec.kind {
+                    SettingKind::Bool => {
+                        if !matches!(spec.default.as_str(), "true" | "false") {
+                            return Err("布尔型全局设置默认值必须为 true 或 false".into());
+                        }
+                    }
+                    SettingKind::Int => {
+                        let Ok(val) = spec.default.parse::<i64>() else {
+                            return Err("整数型全局设置默认值必须为有效整数".into());
+                        };
+                        if let (Some(lo), Some(hi)) = (spec.min, spec.max)
+                            && lo > hi
+                        {
+                            return Err("整数型全局设置 min 不能大于 max".into());
+                        }
+                        if spec.min.is_some_and(|lo| val < lo)
+                            || spec.max.is_some_and(|hi| val > hi)
+                        {
+                            return Err("整数型全局设置默认值超出 min..=max 范围".into());
+                        }
+                    }
+                    SettingKind::Select => {
+                        if spec.options.is_empty() || spec.options.len() > 32 {
+                            return Err("下拉型全局设置必须提供 1..=32 个选项".into());
+                        }
+                        let mut seen_opt = HashSet::new();
+                        for opt in &spec.options {
+                            if opt.value.trim().is_empty()
+                                || !text_ok(&opt.value, 64)
+                                || !label(&opt.label)
+                                || !seen_opt.insert(&opt.value)
+                            {
+                                return Err("下拉型全局设置选项值或标签无效，或值重复".into());
+                            }
+                        }
+                        if !spec.options.iter().any(|opt| opt.value == spec.default) {
+                            return Err("下拉型全局设置默认值必须命中 options 之一".into());
+                        }
+                    }
+                    SettingKind::String => {}
                 }
             }
         }
@@ -492,6 +617,28 @@ pub enum Request {
         #[serde(default)]
         value: String,
     },
+    /// Unified right-rail search query forwarded to an embedded plugin UI.
+    UiSearch {
+        id: u64,
+        request: u64,
+        query: String,
+        #[serde(default)]
+        regex: bool,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<bool>,
+    },
+    /// Unified right-rail navigation request (from a bookmark or search hit).
+    UiNavigate {
+        id: u64,
+        target: String,
+    },
+    /// Host single-focus arbiter notification (`focused: false` instructs the plugin to blur its inputs).
+    UiFocus {
+        id: u64,
+        focused: bool,
+    },
 }
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -566,6 +713,15 @@ pub enum Response {
     UiHostAction {
         request: u64,
         action: UiHostAction,
+    },
+    /// Reply to `Request::UiSearch` with bounded matching hits.
+    UiSearchResult {
+        request: u64,
+        total: usize,
+        #[serde(default)]
+        hits: Vec<UiSearchHit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
@@ -644,6 +800,9 @@ mod tests {
             entry: "test.exe".into(),
             capabilities: capabilities.iter().map(|s| s.to_string()).collect(),
             services: vec![],
+            inspector: vec![],
+            settings: vec![],
+            settings_title: None,
             commands: vec![Command {
                 id: "check".into(),
                 title: "Check".into(),
@@ -924,6 +1083,7 @@ mod tests {
     fn v7_embedded_host_messages_roundtrip() {
         let state = UiHostState {
             theme: UiThemeMode::Dark,
+            accent: None,
             connection: Some(UiConnectionState {
                 connected: true,
                 status: "已连接".into(),
@@ -950,7 +1110,10 @@ mod tests {
                     demo: false,
                     selected: false,
                 }],
+                custom_bauds: vec![250_000],
             }),
+            highlights: vec![],
+            settings: std::collections::BTreeMap::new(),
         };
         let request = Request::UiHostState { id: 4, state };
         let line = serde_json::to_string(&request).unwrap();
@@ -1020,5 +1183,88 @@ mod tests {
         })
         .unwrap();
         assert!(line.contains("\"type\":\"lines\"") && !line.contains("rts"));
+    }
+
+    #[test]
+    fn logfs_capability_and_host_actions_round_trip() {
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"schema":1,"id":"test.logfs","name":"LogFS Tool","version":"1.0.0","api_min":7,"api_max":8,"entry":"tool.exe","capabilities":["command","logfs"],"commands":[{"id":"ping","title":"Ping"}]}"#,
+        )
+        .unwrap();
+        assert!(manifest.validate().is_ok());
+        assert!(manifest.allows("logfs"));
+
+        let start = serde_json::to_string(&UiHostAction::LogStart {
+            session: "rx".into(),
+            ext: Some("jsonl".into()),
+        })
+        .unwrap();
+        assert!(start.contains(r#""type":"log_start""#));
+        assert!(matches!(
+            serde_json::from_str::<UiHostAction>(&start).unwrap(),
+            UiHostAction::LogStart { session, ext }
+                if session == "rx" && ext.as_deref() == Some("jsonl")
+        ));
+
+        let write = serde_json::to_string(&UiHostAction::LogWrite {
+            session: "rx".into(),
+            content: "hello\n".into(),
+        })
+        .unwrap();
+        assert!(write.contains(r#""type":"log_write""#));
+        assert!(matches!(
+            serde_json::from_str::<UiHostAction>(&write).unwrap(),
+            UiHostAction::LogWrite { session, content }
+                if session == "rx" && content == "hello\n"
+        ));
+
+        let stop = serde_json::to_string(&UiHostAction::LogStop {
+            session: "rx".into(),
+        })
+        .unwrap();
+        assert_eq!(stop, r#"{"type":"log_stop","session":"rx"}"#);
+    }
+
+    #[test]
+    fn manifest_settings_schema_validates_and_rejects_invalid() {
+        let valid: Manifest = serde_json::from_str(
+            r#"{
+                "schema": 1,
+                "id": "test.settings",
+                "name": "Settings Tool",
+                "version": "1.0.0",
+                "api_min": 8,
+                "api_max": 8,
+                "entry": "tool.exe",
+                "capabilities": ["command"],
+                "settings": [
+                    {"id":"rate","label":"语速","kind":"int","default":"0","min":-10,"max":10},
+                    {"id":"enabled","label":"启用","kind":"bool","default":"true"},
+                    {"id":"mode","label":"模式","kind":"select","default":"fast","options":[{"value":"fast","label":"快速"},{"value":"slow","label":"慢速"}]}
+                ],
+                "commands": [{"id":"ping","title":"Ping"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(valid.validate().is_ok());
+
+        let bad_int: Manifest = serde_json::from_str(
+            r#"{
+                "schema": 1,
+                "id": "test.bad",
+                "name": "Bad",
+                "version": "1.0.0",
+                "api_min": 8,
+                "api_max": 8,
+                "entry": "tool.exe",
+                "capabilities": ["command"],
+                "settings": [
+                    {"id":"rate","label":"语速","kind":"int","default":"99","min":-10,"max":10}
+                ],
+                "commands": [{"id":"ping","title":"Ping"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(bad_int.validate().is_err());
     }
 }

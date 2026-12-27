@@ -11,9 +11,9 @@ pub use rustcom_plugin_api::{
     SerialRequestTemplate, SerialResultField, SerialActionStateUpdate, SerialTableColumn,
     SerialTableRow, SerialTableRowUpdate,
     SerialSelectOption, SerialUsbMatch, UiAction, UiActionContribution, UiConnectionState,
-    UiContributions, UiDataBits, UiDocument, UiFlowControl, UiHostAction, UiHostState,
-    UiKeyValue, UiNode, UiParity, UiPortOption, UiPresentation, UiSidebarPanel, UiSlot,
-    UiStopBits, UiTabContribution, UiTabItem, UiThemeMode, UiTone,
+    UiContributions, UiDataBits, UiDocument, UiFlowControl, UiHighlightRule, UiHostAction,
+    UiHostState, UiKeyValue, UiNode, UiParity, UiPortOption, UiPresentation, UiSearchHit,
+    UiSidebarPanel, UiSlot, UiStopBits, UiTabContribution, UiTabItem, UiThemeMode, UiTone,
 };
 mod jobs;
 pub mod package;
@@ -29,7 +29,7 @@ use std::thread::JoinHandle;
 mod registry;
 use registry::{Entry, PackageRecord, RollbackTarget};
 use rustcom_plugin_api::MAX_INPUT;
-pub use rustcom_plugin_api::{Command, Field, FieldKind, Group};
+pub use rustcom_plugin_api::{Command, Field, FieldKind, Group, SettingKind, SettingOption, SettingSpec};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +82,10 @@ pub struct Plugin {
     pub enabled: bool,
     pub commands: Vec<Command>,
     pub capabilities: Vec<String>,
+    pub services: Vec<String>,
+    pub inspector: Vec<String>,
+    pub settings: Vec<SettingSpec>,
+    pub settings_title: Option<String>,
     /// Dedicated navigation-page label. `None` means the plugin has no own page.
     pub tab: Option<String>,
     pub groups: Vec<Group>,
@@ -123,6 +127,13 @@ pub enum RuntimeUiEvent {
         plugin: String,
         request: u64,
         action: UiHostAction,
+    },
+    SearchResult {
+        plugin: String,
+        request: u64,
+        total: usize,
+        hits: Vec<UiSearchHit>,
+        error: Option<String>,
     },
     Error {
         plugin: String,
@@ -167,6 +178,7 @@ pub struct Host {
     ui_jobs: HashMap<String, UiJob>,
     decode_completed: Vec<DecodeOutcome>,
     extension_completed: Vec<ExtensionOutcome>,
+    plugin_settings: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 impl Host {
     pub fn update_sources(&self) -> Vec<(String, String, String)> {
@@ -180,13 +192,25 @@ impl Host {
             .collect()
     }
     pub fn open() -> Result<Self, String> {
+        Self::open_for_app("RustCOM", &[])
+    }
+    pub fn open_for_app(app_id: &str, extra_keys: &[[u8; 32]]) -> Result<Self, String> {
+        let safe_app = app_id.trim();
+        let app_dir = if safe_app.is_empty() {
+            "RustCOM"
+        } else {
+            safe_app
+        };
         let base = std::env::var_os("LOCALAPPDATA")
             .filter(|path| Path::new(path).is_absolute())
             .ok_or("LOCALAPPDATA 未设置或不是绝对路径")?;
-        Self::desktop_at(
-            &Path::new(&base).join("RustCOM"),
-            &package::default_trusted_keys()?,
-        )
+        let mut keys = package::default_trusted_keys()?;
+        for key in extra_keys {
+            if !keys.contains(key) {
+                keys.push(*key);
+            }
+        }
+        Self::desktop_at(&Path::new(&base).join(app_dir), &keys)
     }
     fn desktop_at(dir: &Path, keys: &[[u8; 32]]) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(registry::error)?;
@@ -276,6 +300,7 @@ impl Host {
             ui_jobs: HashMap::new(),
             decode_completed: Vec::new(),
             extension_completed: Vec::new(),
+            plugin_settings: std::collections::BTreeMap::new(),
         })
     }
     pub fn list(&self) -> Vec<Plugin> {
@@ -295,6 +320,10 @@ impl Host {
                     enabled: e.enabled,
                     commands: m.commands.clone(),
                     capabilities: m.capabilities.clone(),
+                    services: m.services.clone(),
+                    inspector: m.inspector.clone(),
+                    settings: m.settings.clone(),
+                    settings_title: m.settings_title.clone(),
                     tab: m.tab.clone(),
                     groups: m.groups.clone(),
                     serial_extensions: e.extensions().cloned(),
@@ -705,6 +734,7 @@ impl Host {
             command: command.into(),
             input: input.into(),
         };
+        let settings_json = self.settings_json_for(&entry);
         let mut job = Job::start_with_ticket(
             pending,
             entry,
@@ -716,6 +746,7 @@ impl Host {
             },
             &self.path,
             ui_request,
+            settings_json,
         )?;
         if let Some(extension) = extension {
             job = job.with_extension(extension);
@@ -741,8 +772,9 @@ impl Host {
             subscription: a.subscribe(),
             usb_jtag: a.is_usb_serial_jtag(),
         };
+        let settings_json = self.settings_json_for(&entry);
         self.observers
-            .insert(id.into(), Job::start(entry, task, &self.path)?);
+            .insert(id.into(), Job::start(entry, task, &self.path, settings_json)?);
         Ok(())
     }
     pub fn unobserve(&mut self, id: &str) {
@@ -784,6 +816,8 @@ impl Host {
         let (cancel, stop) = tokio::sync::oneshot::channel();
         let (requests, request_rx) = tokio::sync::mpsc::unbounded_channel();
         let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let settings_json = self.settings_json_for(&entry);
+        let app_dir = self.path.clone();
         let worker_entry = entry;
         let worker = std::thread::Builder::new()
             .name(format!("plugin-ui-{id}"))
@@ -800,6 +834,8 @@ impl Host {
                         request_rx,
                         update_tx,
                         stop,
+                        settings_json,
+                        app_dir,
                     ))
                 } else {
                     rt.block_on(process::ui_session(
@@ -807,6 +843,8 @@ impl Host {
                         request_rx,
                         update_tx,
                         stop,
+                        settings_json,
+                        app_dir,
                     ))
                 };
                 let _ = result;
@@ -944,12 +982,75 @@ impl Host {
         )
     }
 
+    /// Forward a unified right-rail search query to an embedded plugin UI.
+    pub fn ui_search(
+        &self,
+        id: &str,
+        request: u64,
+        query: String,
+        regex: bool,
+        case_sensitive: bool,
+        direction: Option<bool>,
+    ) -> Result<(), String> {
+        self.ui_request(
+            id,
+            process::UiEventRequest::Search {
+                request,
+                query,
+                regex,
+                case_sensitive,
+                direction,
+            },
+        )
+    }
+
+    /// Ask an embedded plugin UI to navigate to a previously returned bookmark/search target.
+    pub fn ui_navigate(&self, id: &str, target: String) -> Result<(), String> {
+        self.ui_request(id, process::UiEventRequest::Navigate { target })
+    }
+
+    /// Notify an embedded plugin UI of host-arbitrated focus state (`focused: false` -> blur).
+    pub fn ui_focus(&self, id: &str, focused: bool) -> Result<(), String> {
+        self.ui_request(id, process::UiEventRequest::Focus { focused })
+    }
+
     /// Whether this plugin declares the embedded native-window presentation.
     pub fn ui_embedded(&self, id: &str) -> bool {
         self.entries
             .iter()
             .find(|entry| entry.manifest.id == id)
             .is_some_and(|entry| entry.manifest.ui_presentation == UiPresentation::EmbeddedWindow)
+    }
+
+    pub fn set_plugin_settings(
+        &mut self,
+        settings: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    ) {
+        self.plugin_settings = settings;
+    }
+
+    fn resolved_settings_map(
+        &self,
+        entry: &Entry,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        let overrides = self.plugin_settings.get(&entry.manifest.id);
+        for spec in &entry.manifest.settings {
+            let value = overrides
+                .and_then(|m| m.get(&spec.id))
+                .cloned()
+                .unwrap_or_else(|| spec.default.clone());
+            map.insert(spec.id.clone(), value);
+        }
+        map
+    }
+
+    fn settings_json_for(&self, entry: &Entry) -> Option<String> {
+        if entry.manifest.settings.is_empty() {
+            return None;
+        }
+        let map = self.resolved_settings_map(entry);
+        serde_json::to_string(&map).ok()
     }
 
     /// Route a short text phrase to the first enabled plugin declaring the `tts.speak` service.
@@ -991,7 +1092,8 @@ impl Host {
             usb_jtag: false,
             timeout_secs: 15,
         };
-        if let Ok(job) = Job::start(entry, task, &self.path) {
+        let settings_json = self.settings_json_for(&entry);
+        if let Ok(job) = Job::start(entry, task, &self.path, settings_json) {
             self.stopping.push(job);
             true
         } else {
@@ -1092,6 +1194,7 @@ impl Host {
             command,
             input: input.into(),
         };
+        let settings_json = self.settings_json_for(&entry);
         let job = Job::start_with_ticket(
             None,
             entry,
@@ -1103,6 +1206,7 @@ impl Host {
             },
             &self.path,
             None,
+            settings_json,
         )?
         .with_decode(token);
         self.jobs.push(job);

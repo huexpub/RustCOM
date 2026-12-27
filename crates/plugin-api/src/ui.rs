@@ -154,18 +154,67 @@ pub struct UiConnectionState {
     /// Port choices the plugin may pin; bounded by the host.
     #[serde(default)]
     pub options: Vec<UiPortOption>,
+    /// User-configured global custom baud rates from RustCOM settings (e.g. 250000).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_bauds: Vec<u32>,
 }
 
-/// Capability state pushed by the host to an embedded plugin UI (API v7).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Highlight rule synchronized from RustCOM's unified right-rail highlight panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct UiHighlightRule {
+    pub name: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<u32>,
+    #[serde(default)]
+    pub bold: bool,
+    /// Optional direction filter: `None` = all, `Some(true)` = RX, `Some(false)` = TX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<bool>,
+}
+
+/// One search match returned by an embedded plugin UI in response to `Request::UiSearch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiSearchHit {
+    /// Opaque plugin-local target identifier used by `Request::UiNavigate`.
+    pub target: String,
+    /// Short heading for the hit (e.g. topic name or message header).
+    pub title: String,
+    /// Short matched text snippet.
+    #[serde(default)]
+    pub snippet: String,
+    /// Optional metadata (timestamp, QoS, byte size, etc.).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub meta: String,
+}
+
+/// Capability state pushed by the host to an embedded plugin UI (API v7+).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiHostState {
     /// Resolved RustCOM appearance. Plugins may use this as their base palette.
     #[serde(default)]
     pub theme: UiThemeMode,
+    /// Optional host brand accent RGB (0xRRGGBB). Omitted when using the default RustCOM green
+    /// for backwards compatibility with older plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<u32>,
     /// Serial connection state; omitted for plugins that do not access serial ports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<UiConnectionState>,
+    /// Active global highlight rules pushed when the plugin declares `"highlight"` in `inspector`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<UiHighlightRule>,
+    /// Resolved global settings declared by this plugin in `manifest.settings`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub settings: std::collections::BTreeMap<String, String>,
 }
 
 /// Host-side control actions an embedded plugin UI may request (API v7).
@@ -211,6 +260,42 @@ pub enum UiHostAction {
         tone: UiTone,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         speak: Option<String>,
+    },
+    /// Add a bookmark entry into RustCOM's unified right-rail bookmark panel.
+    /// Clicking "定位" in the host bookmark panel sends `Request::UiNavigate { target }`.
+    Bookmark {
+        /// Opaque plugin-local target identifier used to jump back.
+        target: String,
+        /// Short title shown in the bookmark card (e.g. MQTT topic).
+        title: String,
+        /// Short content preview shown in the bookmark card.
+        #[serde(default)]
+        preview: String,
+        /// Optional metadata line (e.g. timestamp · QoS · size).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        meta: String,
+    },
+    /// Notify the host single-focus arbiter that the user interacted with this embedded plugin window,
+    /// so the host immediately blurs any focused host-side input (e.g. right-rail Search).
+    Focus,
+    /// Open or switch a host-managed LogFS log file under `history/plugins/<plugin_id>/`.
+    /// Requires the `"logfs"` capability in `manifest.json`.
+    LogStart {
+        /// Logical stream/session name (sanitized into the filename, e.g. `"rx"`, `"broker"`).
+        session: String,
+        /// Optional file extension: `"log"` (default), `"jsonl"`, `"txt"`, or `"csv"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ext: Option<String>,
+    },
+    /// Append text content (one or more lines) to an active LogFS session.
+    /// If the session is not yet open, the host auto-starts it with `.log`.
+    LogWrite {
+        session: String,
+        content: String,
+    },
+    /// Flush and close an active LogFS session file.
+    LogStop {
+        session: String,
     },
 }
 

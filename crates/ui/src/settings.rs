@@ -4,13 +4,51 @@ impl Desktop {
     pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
         let tabs = [
             (SettingsTab::Filter, "串口过滤"),
+            (SettingsTab::Baud, "波特率"),
             (SettingsTab::Display, "接收显示"),
             (SettingsTab::History, "历史"),
         ];
-        let pane = match self.settings_tab {
-            SettingsTab::Filter => self.settings_filter(cx),
-            SettingsTab::Display => self.settings_display(cx),
-            SettingsTab::History => {
+        let mut plugin_tabs: Vec<(String, String)> = self
+            .plugins
+            .entries
+            .iter()
+            .filter(|p| p.enabled && !p.settings.is_empty())
+            .map(|p| {
+                let title = p
+                    .settings_title
+                    .clone()
+                    .unwrap_or_else(|| {
+                        let base = p
+                            .short_name
+                            .as_deref()
+                            .or(p.tab.as_deref())
+                            .unwrap_or(&p.name);
+                        format!("{base}设置")
+                    });
+                (p.id.clone(), title)
+            })
+            .collect();
+        plugin_tabs.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));
+
+        let active_tab = match &self.settings_tab {
+            SettingsTab::Plugin(pid)
+                if !plugin_tabs.iter().any(|(id, _)| id == pid) =>
+            {
+                SettingsTab::Filter
+            }
+            other => other.clone(),
+        };
+
+        let query = self.settings_search.read(cx).value().trim().to_string();
+        let pane = if !query.is_empty() {
+            self.settings_search_results(&query, cx)
+        } else {
+            match &active_tab {
+                SettingsTab::Filter => self.settings_filter(cx),
+                SettingsTab::Baud => self.settings_baud(cx),
+                SettingsTab::Display => self.settings_display(cx),
+                SettingsTab::Plugin(pid) => self.settings_plugin_page(pid, cx),
+                SettingsTab::History => {
                 let mut options = row();
                 for (i, (on, label)) in [(true, "开启"), (false, "关闭")].into_iter().enumerate()
                 {
@@ -41,31 +79,61 @@ impl Desktop {
                         move |s, _, _| s.appearance = mode,
                     ));
                 }
+                let menu_styles = [(false, "文字+图标"), (true, "图标")];
+                let mut menu_options = row();
+                for (i, (icon_only, label)) in menu_styles.into_iter().enumerate() {
+                    menu_options = menu_options.child(Self::button(
+                        cx,
+                        ("menu-style", i),
+                        label,
+                        self.icon_only_menu == icon_only,
+                        move |s, _, _| {
+                            s.icon_only_menu = icon_only;
+                            s.flush_preferences();
+                        },
+                    ));
+                }
                 col()
                     .gap_3()
                     .child("外观模式")
                     .child(options)
+                    .child(div().h(px(1.)).w_full().my_1().bg(rgb(LINE)))
+                    .child("菜单风格")
+                    .child(menu_options)
+                    .child(muted("选择「图标」后，左右两侧菜单栏将收窄为极简图标模式，鼠标悬停显示名称。"))
+            }
             }
         };
-        let in_serial = !matches!(
-            self.settings_tab,
-            SettingsTab::Appearance | SettingsTab::Updates
+        let in_serial = matches!(
+            active_tab,
+            SettingsTab::Filter | SettingsTab::Baud | SettingsTab::Display | SettingsTab::History
         );
-        let categories = [
-            ("settings-serial-category", "串口设置", in_serial, SettingsTab::Filter),
-            (
-                "settings-appearance",
-                "外观",
-                self.settings_tab == SettingsTab::Appearance,
-                SettingsTab::Appearance,
-            ),
-            (
-                "settings-updates",
-                "更新中心",
-                self.settings_tab == SettingsTab::Updates,
-                SettingsTab::Updates,
-            ),
-        ];
+        let mut categories: Vec<(SharedString, String, bool, SettingsTab)> = vec![(
+            SharedString::from("settings-serial-category"),
+            "串口设置".to_string(),
+            in_serial,
+            SettingsTab::Filter,
+        )];
+        for (pi, (pid, title)) in plugin_tabs.iter().enumerate() {
+            categories.push((
+                SharedString::from(format!("settings-plugin-{pi}")),
+                title.clone(),
+                matches!(&active_tab, SettingsTab::Plugin(cur) if cur == pid),
+                SettingsTab::Plugin(pid.clone()),
+            ));
+        }
+        categories.push((
+            SharedString::from("settings-appearance"),
+            "外观".to_string(),
+            active_tab == SettingsTab::Appearance,
+            SettingsTab::Appearance,
+        ));
+        categories.push((
+            SharedString::from("settings-updates"),
+            "更新中心".to_string(),
+            active_tab == SettingsTab::Updates,
+            SettingsTab::Updates,
+        ));
         let mut primary_bar = div()
             .relative()
             .flex()
@@ -101,7 +169,7 @@ impl Desktop {
                     .text_color(rgb(if selected { TEXT } else { DIM }))
                     .when(!selected, |d| d.hover(|h| h.text_color(rgb(TEXT))))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.settings_tab = target;
+                        s.settings_tab = target.clone();
                         cx.notify();
                     }))
                     .child(label)
@@ -119,66 +187,571 @@ impl Desktop {
                     }),
             );
         }
+        let searching = !query.is_empty();
         col()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .p_6()
             .gap_4()
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .child("全局设置"),
+                row()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .child("全局设置"),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().w(px(300.)).child(Input::new(&self.settings_search)))
+                            .when(searching, |r| {
+                                r.child(Self::button(
+                                    cx,
+                                    "clear-settings-search",
+                                    "清除",
+                                    false,
+                                    |s, w, cx| {
+                                        s.settings_search
+                                            .update(cx, |inp, cx| inp.set_value("", w, cx));
+                                    },
+                                ))
+                            }),
+                    ),
             )
+            .when(!searching, |c| c.child(primary_bar))
+            .child(if !searching && in_serial {
+                let sub_nav = col()
+                    .w(px(136.))
+                    .flex_shrink_0()
+                    .pr_3()
+                    .gap_1()
+                    .border_r_1()
+                    .border_color(rgb(LINE))
+                    .children(tabs.into_iter().enumerate().map(|(i, (tab, label))| {
+                        let active = active_tab == tab;
+                        let next_tab = tab.clone();
+                        div()
+                            .id(("settings-tab", i))
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .h(px(32.))
+                            .px_3()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .when(active, |d| d.bg(rgb(PANEL)))
+                            .text_color(rgb(if active { TEXT } else { DIM }))
+                            .when(!active, |item| {
+                                item.hover(|h| h.bg(rgb(PANEL)).text_color(rgb(TEXT)))
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.settings_tab = next_tab.clone();
+                                cx.notify();
+                            }))
+                            .when(active, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(7.))
+                                        .bottom(px(7.))
+                                        .w(px(2.5))
+                                        .rounded_full()
+                                        .bg(rgb(GREEN)),
+                                )
+                            })
+                            .child(label)
+                    }));
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .gap_6()
+                    .child(sub_nav)
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .child(pane),
+                    )
+            } else {
+                div().flex().flex_1().min_h_0().min_w_0().child(
+                    div()
+                        .id("settings-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .child(pane),
+                )
+            })
+    }
+    fn render_plugin_setting_row(
+        &self,
+        plugin_id: &str,
+        spec: &rustcom_plugin_host::SettingSpec,
+        key_prefix: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        use rustcom_plugin_host::SettingKind;
+        let current = self.plugin_setting_value(plugin_id, spec);
+        let pid = plugin_id.to_owned();
+        let sid = spec.id.clone();
+
+        let control = match spec.kind {
+            SettingKind::Bool => {
+                let is_on = current == "true";
+                let pid_on = pid.clone();
+                let sid_on = sid.clone();
+                let pid_off = pid;
+                let sid_off = sid;
+                row()
+                    .gap_1p5()
+                    .child(Self::button(
+                        cx,
+                        SharedString::from(format!("{key_prefix}-on")),
+                        "开启",
+                        is_on,
+                        move |s, _, _| s.set_plugin_setting(&pid_on, &sid_on, "true".into()),
+                    ))
+                    .child(Self::button(
+                        cx,
+                        SharedString::from(format!("{key_prefix}-off")),
+                        "关闭",
+                        !is_on,
+                        move |s, _, _| s.set_plugin_setting(&pid_off, &sid_off, "false".into()),
+                    ))
+            }
+            SettingKind::Int => {
+                let val: i64 = current
+                    .parse()
+                    .ok()
+                    .or_else(|| spec.default.parse().ok())
+                    .unwrap_or(0);
+                let lo = spec.min.unwrap_or(i64::MIN);
+                let hi = spec.max.unwrap_or(i64::MAX);
+                let step = match (spec.min, spec.max) {
+                    (Some(a), Some(b)) if (b - a) >= 50 => 5,
+                    _ => 1,
+                };
+                let dec = (val.saturating_sub(step)).clamp(lo, hi);
+                let inc = (val.saturating_add(step)).clamp(lo, hi);
+                let pid_dec = pid.clone();
+                let sid_dec = sid.clone();
+                let pid_inc = pid;
+                let sid_inc = sid;
+                row()
+                    .gap_1p5()
+                    .child(Self::button(
+                        cx,
+                        SharedString::from(format!("{key_prefix}-dec")),
+                        format!("-{step}"),
+                        false,
+                        move |s, _, _| s.set_plugin_setting(&pid_dec, &sid_dec, dec.to_string()),
+                    ))
+                    .child(
+                        div()
+                            .min_w(px(52.))
+                            .h(px(30.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(rgb(BG))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .font_family("Consolas")
+                            .text_size(px(13.))
+                            .child(val.to_string()),
+                    )
+                    .child(Self::button(
+                        cx,
+                        SharedString::from(format!("{key_prefix}-inc")),
+                        format!("+{step}"),
+                        false,
+                        move |s, _, _| s.set_plugin_setting(&pid_inc, &sid_inc, inc.to_string()),
+                    ))
+                    .when(spec.min.is_some() || spec.max.is_some(), |r| {
+                        let range = match (spec.min, spec.max) {
+                            (Some(a), Some(b)) => format!("{a} ~ {b}"),
+                            (Some(a), None) => format!("≥ {a}"),
+                            (None, Some(b)) => format!("≤ {b}"),
+                            (None, None) => String::new(),
+                        };
+                        r.child(muted(range))
+                    })
+            }
+            SettingKind::Select => {
+                let mut opts = row().flex_wrap().gap_1p5();
+                for (oi, opt) in spec.options.iter().enumerate() {
+                    let selected = current == opt.value;
+                    let pid_o = pid.clone();
+                    let sid_o = sid.clone();
+                    let val_o = opt.value.clone();
+                    opts = opts.child(Self::button(
+                        cx,
+                        SharedString::from(format!("{key_prefix}-opt-{oi}")),
+                        opt.label.clone(),
+                        selected,
+                        move |s, _, _| s.set_plugin_setting(&pid_o, &sid_o, val_o.clone()),
+                    ));
+                }
+                opts
+            }
+            SettingKind::String => row().child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .font_family("Consolas")
+                    .text_size(px(12.))
+                    .child(if current.is_empty() {
+                        "（空）".to_string()
+                    } else {
+                        current
+                    }),
+            ),
+        };
+
+        row()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_4()
+            .py_2()
             .child(
                 col()
-                    .gap_3()
-                    .child(primary_bar)
-                    .when(in_serial, |d| {
-                        d.child(
-                            row()
-                                .self_start()
-                                .items_center()
-                                .gap(px(2.))
-                                .p(px(3.))
-                                .rounded_md()
-                                .bg(rgb(PANEL))
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .children(tabs.into_iter().enumerate().map(
-                                    |(i, (tab, label))| {
-                                        let active = self.settings_tab == tab;
-                                        row()
-                                            .id(("settings-tab", i))
-                                            .h(px(28.))
-                                            .px_4()
-                                            .rounded_sm()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_size(px(12.))
-                                            .font_weight(if active {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .bg(rgb(if active { 0x2b4028 } else { PANEL }))
-                                            .text_color(rgb(if active { GREEN } else { DIM }))
-                                            .when(!active, |item| {
-                                                item.hover(|h| {
-                                                    h.bg(rgb(0x222832)).text_color(rgb(TEXT))
-                                                })
-                                            })
-                                            .on_click(cx.listener(move |s, _, _, cx| {
-                                                s.settings_tab = tab;
-                                                cx.notify();
-                                            }))
-                                            .child(label)
-                                    },
-                                )),
-                        )
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(spec.label.clone()),
+                    )
+                    .when(!spec.description.is_empty(), |c| {
+                        c.child(muted(spec.description.clone()))
                     }),
             )
-            .child(pane)
+            .child(control)
+    }
+    fn settings_plugin_page(&self, plugin_id: &str, cx: &Context<Self>) -> Div {
+        let Some(plugin) = self
+            .plugins
+            .entries
+            .iter()
+            .find(|p| p.enabled && p.id == plugin_id && !p.settings.is_empty())
+        else {
+            return col()
+                .gap_2()
+                .py_6()
+                .child("该插件未启用或未声明全局设置");
+        };
+        let title = plugin.settings_title.clone().unwrap_or_else(|| {
+            let base = plugin
+                .short_name
+                .as_deref()
+                .or(plugin.tab.as_deref())
+                .unwrap_or(&plugin.name);
+            format!("{base}设置")
+        });
+        let pid_reset = plugin.id.clone();
+        let mut body = col()
+            .gap_3()
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().text_lg().child(title))
+                            .child(muted(format!("{} · v{}", plugin.name, plugin.version))),
+                    )
+                    .child(Self::button(
+                        cx,
+                        "plugin-settings-reset",
+                        "恢复默认",
+                        false,
+                        move |s, _, _| s.reset_plugin_settings(&pid_reset),
+                    )),
+            );
+        for (si, spec) in plugin.settings.iter().enumerate() {
+            if si > 0 {
+                body = body.child(div().h(px(1.)).w_full().bg(rgb(LINE)));
+            }
+            body = body.child(self.render_plugin_setting_row(
+                &plugin.id,
+                spec,
+                &format!("ps-{si}"),
+                cx,
+            ));
+        }
+        body
+    }
+    fn settings_search_results(&self, query: &str, cx: &Context<Self>) -> Div {
+        let needle = query.to_ascii_lowercase();
+        let builtin_items = [
+            (
+                SettingsTab::Filter,
+                "串口设置 · 串口过滤",
+                "按名称、厂商、USB VID/PID 正则过滤串口列表",
+            ),
+            (
+                SettingsTab::Baud,
+                "串口设置 · 自定义波特率",
+                "添加或删除自定义波特率，同步给串口页与插件",
+            ),
+            (
+                SettingsTab::Display,
+                "串口设置 · 接收显示",
+                "RX 文本断帧静默时间、时间戳显示模式",
+            ),
+            (
+                SettingsTab::History,
+                "串口设置 · 历史记录",
+                "新连接默认开启或关闭串口历史自动记录与保存目录",
+            ),
+            (
+                SettingsTab::Appearance,
+                "外观 · 外观模式与菜单风格",
+                "切换暗黑/白色主题，以及左右菜单栏的显示风格",
+            ),
+            (
+                SettingsTab::Updates,
+                "更新中心",
+                "检查 RustCOM 主程序与已安装插件的在线更新与自动检查开关",
+            ),
+        ];
+
+        let mut results = col().gap_2();
+        let mut count = 0usize;
+
+        for (idx, (tab, title, desc)) in builtin_items.into_iter().enumerate() {
+            if title.to_ascii_lowercase().contains(&needle)
+                || desc.to_ascii_lowercase().contains(&needle)
+            {
+                if count > 0 {
+                    results = results.child(div().h(px(1.)).w_full().bg(rgb(LINE)));
+                }
+                count += 1;
+                let target_tab = tab.clone();
+                results = results.child(
+                    row()
+                        .id(("search-builtin", idx))
+                        .py_2p5()
+                        .px_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|h| h.bg(rgb(PANEL)))
+                        .justify_between()
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.settings_tab = target_tab.clone();
+                            s.settings_search
+                                .update(cx, |inp, cx| inp.set_value("", w, cx));
+                            cx.notify();
+                        }))
+                        .child(
+                            col()
+                                .gap_0p5()
+                                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(muted(desc)),
+                        )
+                        .child(div().text_size(px(12.)).text_color(rgb(GREEN)).child("前往 ›")),
+                );
+            }
+        }
+
+        for (pi, plugin) in self
+            .plugins
+            .entries
+            .iter()
+            .filter(|p| p.enabled && !p.settings.is_empty())
+            .enumerate()
+        {
+            let tab_title = plugin.settings_title.clone().unwrap_or_else(|| {
+                let base = plugin
+                    .short_name
+                    .as_deref()
+                    .or(plugin.tab.as_deref())
+                    .unwrap_or(&plugin.name);
+                format!("{base}设置")
+            });
+            let plugin_match = plugin.name.to_ascii_lowercase().contains(&needle)
+                || plugin.id.to_ascii_lowercase().contains(&needle)
+                || tab_title.to_ascii_lowercase().contains(&needle)
+                || plugin
+                    .short_name
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
+            for (si, spec) in plugin.settings.iter().enumerate() {
+                if plugin_match
+                    || spec.label.to_ascii_lowercase().contains(&needle)
+                    || spec.description.to_ascii_lowercase().contains(&needle)
+                    || spec.id.to_ascii_lowercase().contains(&needle)
+                {
+                    if count > 0 {
+                        results = results.child(div().h(px(1.)).w_full().bg(rgb(LINE)));
+                    }
+                    count += 1;
+                    results = results.child(
+                        col()
+                            .py_1()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(GREEN))
+                                    .child(tab_title.clone()),
+                            )
+                            .child(self.render_plugin_setting_row(
+                                &plugin.id,
+                                spec,
+                                &format!("ps-search-{pi}-{si}"),
+                                cx,
+                            )),
+                    );
+                }
+            }
+        }
+
+        if count == 0 {
+            col()
+                .py_6()
+                .gap_2()
+                .child(format!("未找到与「{query}」匹配的设置项"))
+                .child(muted("请尝试其他关键词"))
+        } else {
+            col()
+                .gap_3()
+                .child(muted(format!("找到 {count} 项匹配设置")))
+                .child(results)
+        }
+    }
+    fn settings_baud(&self, cx: &Context<Self>) -> Div {
+        let mut builtin_row = row().flex_wrap().gap_1p5();
+        for &baud in &BAUD {
+            builtin_row = builtin_row.child(
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .font_family("Consolas")
+                    .text_size(px(12.))
+                    .text_color(rgb(DIM))
+                    .child(baud.to_string()),
+            );
+        }
+
+        let mut custom_row = row().flex_wrap().gap_2();
+        if self.custom_bauds.is_empty() {
+            custom_row = custom_row.child(muted("尚未添加自定义波特率"));
+        } else {
+            for (idx, &baud) in self.custom_bauds.iter().enumerate() {
+                custom_row = custom_row.child(
+                    row()
+                        .h(px(28.))
+                        .pl_2p5()
+                        .pr_1p5()
+                        .gap_1p5()
+                        .rounded_md()
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT))
+                                .child(baud.to_string()),
+                        )
+                        .child(
+                            div()
+                                .id(("del-custom-baud", idx))
+                                .w(px(18.))
+                                .h(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .text_color(rgb(DIM))
+                                .hover(|h| h.bg(rgb(0x3a2022)).text_color(rgb(0xff8f8f)))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.remove_custom_baud(baud);
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                );
+            }
+        }
+
+        col()
+            .gap_4()
+            .child(
+                col()
+                    .gap_2()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child("自定义波特率"))
+                    .child(muted(
+                        "添加的波特率会与内置列表合并，同步显示在串口页及插件的波特率选项中（支持 50 ~ 4000000）。",
+                    ))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().w(px(240.)).child(Input::new(&self.custom_baud_input)))
+                            .child(Self::button(
+                                cx,
+                                "add-custom-baud",
+                                "添加",
+                                true,
+                                |s, w, cx| {
+                                    let raw = s.custom_baud_input.read(cx).value().to_string();
+                                    match s.add_custom_baud(&raw, false) {
+                                        Ok(_) => {
+                                            s.custom_baud_error = None;
+                                            s.custom_baud_input
+                                                .update(cx, |inp, cx| inp.set_value("", w, cx));
+                                        }
+                                        Err(err) => s.custom_baud_error = Some(err),
+                                    }
+                                },
+                            )),
+                    )
+                    .when_some(self.custom_baud_error.clone(), |c, err| {
+                        c.child(div().text_size(px(12.)).text_color(rgb(0xff938b)).child(err))
+                    })
+                    .child(custom_row),
+            )
+            .child(div().h(px(1.)).w_full().bg(rgb(LINE)))
+            .child(
+                col()
+                    .gap_2()
+                    .child(muted("内置常用波特率"))
+                    .child(builtin_row),
+            )
     }
     fn settings_filter(&self, cx: &Context<Self>) -> Div {
         let filter_result = self.filtered_ports();
@@ -224,7 +797,7 @@ impl Desktop {
                 "按设备名称、厂商、类型、硬件 ID 的正则表达式过滤“串口”页的端口列表，不区分大小写。包含规则须命中且排除规则不得命中；留空表示不限制。",
             ))
             .child(muted(
-                "匹配范围：端口名、Windows 设备友好名称、厂商、USB VID/PID、实例 ID（如 BTHENUM、VID_1A86）。",
+                "匹配范围：端口名、Windows 设备友好名称、厂商、USB VID/PID、实例 ID。",
             ))
             .child(
                 col()
@@ -294,6 +867,7 @@ impl Desktop {
                         .child(format!("正则表达式无效：{err}")),
                 )
             })
+            .child(div().h(px(1.)).w_full().bg(rgb(LINE)))
             .child(
                 col()
                     .gap_2()
@@ -318,9 +892,7 @@ impl Desktop {
                     .children(self.discovery.error.as_ref().map(|err| muted(format!("扫描失败，正在重试：{err}"))))
                     .child(div().id("filter-preview").max_h(px(160.)).overflow_y_scroll().child(matched_list)),
             )
-            .child(muted(
-                "示例：包含 `WCH|CH34[03]` 只看 WCH/CH34x；排除 `蓝牙|Bluetooth|BTHENUM` 隐藏蓝牙虚拟串口。修改实时生效，不会关闭或切换当前端口。",
-            ))
+            .child(muted("修改实时生效，不会关闭或切换当前端口。"))
     }
     fn settings_display(&self, cx: &Context<Self>) -> Div {
         col()

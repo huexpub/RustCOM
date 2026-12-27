@@ -1,8 +1,26 @@
 use super::*;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum HistoryTab {
+    #[default]
+    Serial,
+    Plugin(String),
+}
+
+struct PluginPreview {
+    path: PathBuf,
+    name: String,
+    content: String,
+    truncated: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Archive {
+    tab: HistoryTab,
     files: Vec<SessionFile>,
+    plugin_files: HashMap<String, Vec<logfs::PluginLogFile>>,
+    discovered_plugins: Vec<String>,
+    preview: Option<PluginPreview>,
     scanning: bool,
     replay: Option<Replay>,
     serial: u64,
@@ -105,18 +123,44 @@ impl Desktop {
         let Some(dir) = self.recording.dir.clone() else {
             return;
         };
+        let declared_ids: Vec<String> = self
+            .plugins
+            .entries
+            .iter()
+            .filter(|p| p.enabled && p.capabilities.iter().any(|c| c == "logfs"))
+            .map(|p| p.id.clone())
+            .collect();
         self.archive.scanning = true;
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { list_files(&dir) })
+                .spawn(async move {
+                    let serial = list_files(&dir);
+                    let discovered = logfs::list_existing_plugin_ids(&dir);
+                    let mut all_ids = declared_ids;
+                    for id in &discovered {
+                        if !all_ids.iter().any(|existing| existing == id) {
+                            all_ids.push(id.clone());
+                        }
+                    }
+                    let mut plugin_files = HashMap::new();
+                    for id in all_ids {
+                        if let Ok(list) = logfs::list_plugin_files(&dir, &id) {
+                            plugin_files.insert(id, list);
+                        }
+                    }
+                    (serial, discovered, plugin_files)
+                })
                 .await;
             let _ = weak.update(cx, |s, cx| {
                 s.archive.scanning = false;
-                match result {
+                let (serial, discovered, plugin_files) = result;
+                match serial {
                     Ok(files) => s.archive.files = files,
                     Err(e) => s.message = format!("读取历史目录失败 · {e}"),
                 }
+                s.archive.discovered_plugins = discovered;
+                s.archive.plugin_files = plugin_files;
                 cx.notify();
             });
         })
@@ -168,14 +212,103 @@ impl Desktop {
         .detach();
     }
     fn open_history_dir(&mut self, cx: &mut Context<Self>) {
-        let Some(dir) = &self.recording.dir else {
+        let dir = match &self.archive.tab {
+            HistoryTab::Serial => self.recording.dir.clone(),
+            HistoryTab::Plugin(plugin_id) => self.logfs.plugin_dir(plugin_id),
+        };
+        let Some(dir) = dir else {
             self.message = "个人目录不可用".into();
             return;
         };
-        match std::fs::create_dir_all(dir) {
-            Ok(()) => cx.open_with_system(dir),
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => cx.open_with_system(&dir),
             Err(e) => self.message = format!("无法打开日志目录 · {e}"),
         }
+    }
+    fn preview_plugin_log(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = filename(&path);
+        match logfs::read_preview(&path, 64 * 1024) {
+            Ok((content, truncated)) => {
+                self.archive.preview = Some(PluginPreview {
+                    path,
+                    name,
+                    content,
+                    truncated,
+                });
+            }
+            Err(err) => {
+                self.message = format!("读取日志预览失败 · {err}");
+            }
+        }
+        cx.notify();
+    }
+    fn delete_plugin_log(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match self.logfs.delete_file(&path) {
+            Ok(()) => {
+                if self
+                    .archive
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.path == path)
+                {
+                    self.archive.preview = None;
+                }
+                self.refresh_history(cx);
+            }
+            Err(err) => {
+                self.message = format!("删除日志失败 · {err}");
+                cx.notify();
+            }
+        }
+    }
+    fn history_tabs(&self) -> Vec<(HistoryTab, String, usize, bool)> {
+        let mut tabs = vec![(
+            HistoryTab::Serial,
+            "串口".to_string(),
+            self.archive.files.len(),
+            self.recording.running(),
+        )];
+        let mut seen = Vec::new();
+        for plugin in &self.plugins.entries {
+            if plugin.enabled && plugin.capabilities.iter().any(|c| c == "logfs") {
+                let label = plugin
+                    .tab
+                    .as_deref()
+                    .or(plugin.short_name.as_deref())
+                    .unwrap_or(&plugin.name)
+                    .to_string();
+                let count = self
+                    .archive
+                    .plugin_files
+                    .get(&plugin.id)
+                    .map_or(0, Vec::len);
+                let active = self.logfs.is_active(&plugin.id);
+                seen.push(plugin.id.clone());
+                tabs.push((HistoryTab::Plugin(plugin.id.clone()), label, count, active));
+            }
+        }
+        for id in &self.archive.discovered_plugins {
+            if seen.iter().any(|s| s == id) {
+                continue;
+            }
+            let label = self
+                .plugins
+                .entries
+                .iter()
+                .find(|p| &p.id == id)
+                .map(|p| {
+                    p.tab
+                        .as_deref()
+                        .or(p.short_name.as_deref())
+                        .unwrap_or(&p.name)
+                        .to_string()
+                })
+                .unwrap_or_else(|| id.clone());
+            let count = self.archive.plugin_files.get(id).map_or(0, Vec::len);
+            let active = self.logfs.is_active(id);
+            tabs.push((HistoryTab::Plugin(id.clone()), label, count, active));
+        }
+        tabs
     }
     pub(super) fn request_page(
         &mut self,
@@ -406,52 +539,152 @@ impl Desktop {
         self.request_page(view.path.clone(), offsets, cx);
     }
     pub(super) fn history(&self, cx: &Context<Self>) -> Div {
-        let files = &self.archive.files;
+        let tabs = self.history_tabs();
+        let active_tab = if tabs.iter().any(|(t, _, _, _)| t == &self.archive.tab) {
+            self.archive.tab.clone()
+        } else {
+            HistoryTab::Serial
+        };
+        let is_serial = matches!(active_tab, HistoryTab::Serial);
+        let active_count = tabs
+            .iter()
+            .find(|(t, _, _, _)| t == &active_tab)
+            .map_or(0, |(_, _, c, _)| *c);
+
+        let mut tab_bar = div()
+            .relative()
+            .flex()
+            .items_end()
+            .w_full()
+            .gap_6()
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(rgb(LINE)),
+            );
+        for (idx, (target, label, count, recording_now)) in tabs.iter().enumerate() {
+            let selected = *target == active_tab;
+            let next_tab = target.clone();
+            tab_bar = tab_bar.child(
+                div()
+                    .id(("history-tab", idx))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .pb(px(10.))
+                    .pt(px(2.))
+                    .px(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(14.))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if selected { TEXT } else { DIM }))
+                    .when(!selected, |d| d.hover(|h| h.text_color(rgb(TEXT))))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.archive.tab != next_tab {
+                            s.archive.tab = next_tab.clone();
+                            s.archive.preview = None;
+                            s.refresh_history(cx);
+                            cx.notify();
+                        }
+                    }))
+                    .when(*recording_now, |d| {
+                        d.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(GREEN)))
+                    })
+                    .child(label.clone())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(DIM))
+                            .child(format!("{count}")),
+                    )
+                    .when(selected, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(rgb(GREEN)),
+                        )
+                    }),
+            );
+        }
+
+        let header = row()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .child("历史日志"),
+            )
+            .child(muted(format!("{active_count} 条")))
+            .child(div().flex_1())
+            .when(is_serial, |r| {
+                r.child(Self::button(
+                    cx,
+                    "import-history",
+                    "导入日志",
+                    false,
+                    |s, _, cx| s.import_log(cx),
+                ))
+            })
+            .child(Self::button(
+                cx,
+                "open-history",
+                "打开目录",
+                false,
+                |s, _, cx| s.open_history_dir(cx),
+            ))
+            .child(Self::button(
+                cx,
+                "refresh-history",
+                "刷新",
+                false,
+                |s, _, cx| s.refresh_history(cx),
+            ));
+
         let panel = col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .p_5()
-            .gap_3()
-            .child(
-                row()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .child("串口历史"),
-                    )
-                    .child(muted(format!("{} 条", files.len())))
-                    .child(div().flex_1())
-                    .child(Self::button(
-                        cx,
-                        "import-history",
-                        "导入日志",
-                        false,
-                        |s, _, cx| s.import_log(cx),
-                    ))
-                    .child(Self::button(
-                        cx,
-                        "open-history",
-                        "打开目录",
-                        false,
-                        |s, _, cx| s.open_history_dir(cx),
-                    ))
-                    .child(Self::button(
-                        cx,
-                        "refresh-history",
-                        "刷新",
-                        false,
-                        |s, _, cx| s.refresh_history(cx),
-                    )),
-            )
-            .child(muted(if self.archive.loading {
-                "正在加载日志…"
-            } else if self.archive.scanning {
-                "正在读取记录…"
-            } else {
-                "按最近写入时间排列，点击记录在串口页查看完整收发过程。"
-            }));
+            .p_6()
+            .gap_4()
+            .child(header)
+            .child(tab_bar);
+
+        match active_tab {
+            HistoryTab::Serial => self.serial_history_body(panel, cx),
+            HistoryTab::Plugin(plugin_id) => {
+                let label = tabs
+                    .iter()
+                    .find(|(t, _, _, _)| matches!(t, HistoryTab::Plugin(id) if id == &plugin_id))
+                    .map(|(_, l, _, _)| l.clone())
+                    .unwrap_or_else(|| plugin_id.clone());
+                self.plugin_history_body(panel, &plugin_id, &label, cx)
+            }
+        }
+    }
+
+    fn serial_history_body(&self, panel: Div, cx: &Context<Self>) -> Div {
+        let files = &self.archive.files;
+        let panel = panel.child(muted(if self.archive.loading {
+            "正在加载日志…"
+        } else if self.archive.scanning {
+            "正在读取记录…"
+        } else {
+            "串口默认接入统一日志（logfs），按最近写入时间排列，点击记录在串口页回放完整收发。"
+        }));
         if files.is_empty() {
             return panel.when(!self.archive.scanning, |d| {
                 d.child(
@@ -513,6 +746,238 @@ impl Desktop {
                         }))
                     })),
             )
+    }
+
+    fn plugin_history_body(
+        &self,
+        panel: Div,
+        plugin_id: &str,
+        label: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let files = self
+            .archive
+            .plugin_files
+            .get(plugin_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let active_now = self.logfs.is_active(plugin_id);
+        let panel = panel.child(
+            row()
+                .gap_2()
+                .child(muted(if self.archive.scanning {
+                    "正在读取日志…".to_string()
+                } else {
+                    format!(
+                        "{label} 通过主框架 logfs 托管存储，按最近写入时间排列，点击记录预览内容。"
+                    )
+                }))
+                .when(active_now, |r| {
+                    r.child(
+                        row()
+                            .h(px(20.))
+                            .px_2()
+                            .rounded_full()
+                            .bg(rgb(0x243222))
+                            .text_size(px(11.))
+                            .text_color(rgb(GREEN))
+                            .child("记录中"),
+                    )
+                }),
+        );
+
+        if files.is_empty() {
+            return panel.when(!self.archive.scanning, |d| {
+                d.child(
+                    col()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(format!("暂无 {label} 日志记录"))
+                        .child(muted(format!(
+                            "在 {label} 页面开启日志记录后，将通过 logfs 自动保存并显示在此处。"
+                        ))),
+                )
+            });
+        }
+
+        let columns = |name: Div, status: Div, size: Div, actions: Div| {
+            row()
+                .px_3()
+                .gap_3()
+                .child(name.flex_1().min_w_0().truncate())
+                .child(status.w(px(80.)))
+                .child(size.w(px(88.)).text_right())
+                .child(actions.w(px(136.)).justify_end())
+        };
+
+        let list = div()
+            .id("plugin-history-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .children(files.iter().enumerate().map(|(i, file)| {
+                let path_preview = file.path.clone();
+                let path_open = file.path.clone();
+                let path_delete = file.path.clone();
+                let selected = self
+                    .archive
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| p.path == file.path);
+                let writing = self.logfs.is_file_active(&file.path);
+                let status_cell = if writing {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(GREEN))
+                        .child("写入中")
+                } else {
+                    muted("已归档")
+                };
+                let actions = row()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id(("plugin-log-open", i))
+                            .px_2()
+                            .py(px(3.))
+                            .rounded_sm()
+                            .bg(rgb(BG))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .cursor_pointer()
+                            .hover(|h| h.bg(rgb(LINE)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.open_with_system(&path_open);
+                            }))
+                            .child("打开"),
+                    )
+                    .child(
+                        div()
+                            .id(("plugin-log-del", i))
+                            .px_2()
+                            .py(px(3.))
+                            .rounded_sm()
+                            .bg(rgb(BG))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .text_size(px(11.))
+                            .text_color(rgb(if writing { DIM } else { 0xff8f8f }))
+                            .when(!writing, |d| {
+                                d.cursor_pointer()
+                                    .hover(|h| h.bg(rgb(0x3a2022)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.delete_plugin_log(path_delete.clone(), cx);
+                                    }))
+                            })
+                            .child("删除"),
+                    );
+                columns(
+                    div().font_family("Consolas").child(file.name.clone()),
+                    status_cell,
+                    muted(file_size(file.size)),
+                    actions,
+                )
+                .id(("plugin-log", i))
+                .h(px(42.))
+                .mb_1()
+                .rounded_md()
+                .bg(rgb(if selected { 0x2b4028 } else { PANEL }))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(LINE)))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.preview_plugin_log(path_preview.clone(), cx);
+                }))
+            }));
+
+        let mut body = panel
+            .child(columns(
+                muted("日志文件"),
+                muted("状态"),
+                muted("大小"),
+                row().justify_end().child(muted("操作")),
+            ))
+            .child(list);
+
+        if let Some(preview) = &self.archive.preview {
+            let open_path = preview.path.clone();
+            body = body.child(
+                col()
+                    .h(px(220.))
+                    .p_3()
+                    .gap_2()
+                    .rounded_lg()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(preview.name.clone()),
+                            )
+                            .when(preview.truncated, |r| r.child(muted("（仅预览前 64 KiB）")))
+                            .child(div().flex_1())
+                            .child(
+                                Self::button(
+                                    cx,
+                                    "preview-open-external",
+                                    "外部打开",
+                                    false,
+                                    move |_, _, cx| cx.open_with_system(&open_path),
+                                )
+                                .h(px(26.))
+                                .px_2()
+                                .text_size(px(12.)),
+                            )
+                            .child(
+                                Self::button(
+                                    cx,
+                                    "preview-close",
+                                    "关闭",
+                                    false,
+                                    |s, _, cx| {
+                                        s.archive.preview = None;
+                                        cx.notify();
+                                    },
+                                )
+                                .h(px(26.))
+                                .px_2()
+                                .text_size(px(12.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("plugin-log-preview")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(BG))
+                            .font_family("Consolas")
+                            .text_size(px(12.))
+                            .text_color(rgb(TEXT))
+                            .child(if preview.content.is_empty() {
+                                "（空文件）".to_string()
+                            } else {
+                                preview.content.clone()
+                            }),
+                    ),
+            );
+        }
+        body
     }
 }
 

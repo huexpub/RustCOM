@@ -58,10 +58,16 @@ impl Desktop {
         })
         .detach();
         let filter_include = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("包含正则，可留空，例如 WCH|CH34[03]")
+            InputState::new(window, cx).placeholder("包含正则（可留空）")
         });
         let filter_exclude = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("排除正则，可留空，例如 蓝牙|BTHENUM")
+            InputState::new(window, cx).placeholder("排除正则（可留空）")
+        });
+        let custom_baud_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入波特率（50 ~ 4000000）")
+        });
+        let settings_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索设置项")
         });
         filter_include.update(cx, |input, cx| {
             input.set_value(initial_filter.include.clone(), window, cx)
@@ -102,6 +108,31 @@ impl Desktop {
                 cx.notify();
             }
         })
+        .detach();
+        cx.subscribe_in(
+            &custom_baud_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let select = this.custom_baud_modal;
+                    let raw = this.custom_baud_input.read(cx).value().to_string();
+                    match this.add_custom_baud(&raw, select) {
+                        Ok(_) => {
+                            this.custom_baud_error = None;
+                            this.custom_baud_modal = false;
+                            this.custom_baud_input
+                                .update(cx, |inp, cx| inp.set_value("", window, cx));
+                        }
+                        Err(err) => this.custom_baud_error = Some(err),
+                    }
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    this.custom_baud_error = None;
+                }
+                _ => {}
+            },
+        )
         .detach();
         cx.spawn(async move |weak, cx| {
             loop {
@@ -172,23 +203,126 @@ impl Desktop {
             tx_height: px(initial.tx_height),
             tx_resize_origin: None,
             rx_font_size: initial.rx_font_size,
+            plugin_nav_order: initial.plugin_nav_order,
+            icon_only_menu: initial.icon_only_menu,
+            custom_bauds: initial.custom_bauds,
+            custom_baud_input,
+            custom_baud_modal: false,
+            custom_baud_error: None,
+            plugin_settings: initial.plugin_settings,
+            settings_search,
             dtr: false,
             rts: false,
             hex_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
             message,
             recording: Default::default(),
+            logfs: Default::default(),
             archive: Default::default(),
             export_menu: false,
             text_rows: Default::default(),
             hex_rows: Default::default(),
         };
-        cx.on_release(|s, _| s.stop_recording()).detach();
+        cx.on_release(|s, _| {
+            s.stop_recording();
+            s.logfs.stop_all();
+        })
+        .detach();
         app.scan_ports(true, cx);
         app.open_plugins(cx);
+        app.sync_plugin_settings();
         app
     }
     pub(super) fn status_label(&self) -> &'static str {
         status_text(&self.status, self.closing, self.retry.is_some())
+    }
+    pub(super) fn all_bauds(&self) -> Vec<u32> {
+        let mut list: Vec<u32> = BAUD.to_vec();
+        list.extend_from_slice(&self.custom_bauds);
+        if (50..=4_000_000).contains(&self.config.baud) && !list.contains(&self.config.baud) {
+            list.push(self.config.baud);
+        }
+        list.sort_unstable();
+        list.dedup();
+        list
+    }
+    pub(super) fn add_custom_baud(
+        &mut self,
+        raw: &str,
+        select_for_serial: bool,
+    ) -> Result<u32, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("请输入波特率数值".into());
+        }
+        let val: u32 = trimmed
+            .parse()
+            .map_err(|_| "请输入有效的正整数波特率".to_string())?;
+        if !(50..=4_000_000).contains(&val) {
+            return Err("波特率须在 50 ~ 4000000 之间".into());
+        }
+        if !BAUD.contains(&val) && !self.custom_bauds.contains(&val) {
+            if self.custom_bauds.len() >= 32 {
+                return Err("自定义波特率最多保存 32 个".into());
+            }
+            self.custom_bauds.push(val);
+            self.custom_bauds.sort_unstable();
+            self.custom_bauds.dedup();
+            self.flush_preferences();
+        }
+        if select_for_serial {
+            if !self.active() {
+                self.config.baud = val;
+                self.save_local();
+                self.message.clear();
+            } else {
+                self.message = format!("已添加 {val} baud，断开连接后可选用");
+            }
+        }
+        Ok(val)
+    }
+    pub(super) fn remove_custom_baud(&mut self, baud: u32) {
+        self.custom_bauds.retain(|&b| b != baud);
+        self.flush_preferences();
+    }
+    pub(super) fn plugin_setting_value(
+        &self,
+        plugin_id: &str,
+        spec: &rustcom_plugin_host::SettingSpec,
+    ) -> String {
+        self.plugin_settings
+            .get(plugin_id)
+            .and_then(|m| m.get(&spec.id))
+            .cloned()
+            .unwrap_or_else(|| spec.default.clone())
+    }
+    pub(super) fn resolved_plugin_settings(
+        &self,
+        plugin: &rustcom_plugin_host::Plugin,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        for spec in &plugin.settings {
+            out.insert(spec.id.clone(), self.plugin_setting_value(&plugin.id, spec));
+        }
+        out
+    }
+    pub(super) fn sync_plugin_settings(&mut self) {
+        if let Some(host) = self.plugins.host.as_mut() {
+            host.set_plugin_settings(self.plugin_settings.clone());
+        }
+        self.refresh_embedded_states(&[]);
+    }
+    pub(super) fn set_plugin_setting(&mut self, plugin_id: &str, setting_id: &str, value: String) {
+        self.plugin_settings
+            .entry(plugin_id.to_owned())
+            .or_default()
+            .insert(setting_id.to_owned(), value);
+        self.sync_plugin_settings();
+        self.flush_preferences();
+    }
+    pub(super) fn reset_plugin_settings(&mut self, plugin_id: &str) {
+        self.plugin_settings.remove(plugin_id);
+        self.sync_plugin_settings();
+        self.flush_preferences();
     }
     pub(super) fn terminal_session(&self) -> Option<&Session> {
         self.terminal_port

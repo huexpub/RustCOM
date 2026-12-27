@@ -123,6 +123,16 @@ impl Render for Resize {
         div()
     }
 }
+struct PluginBookmark {
+    id: u64,
+    plugin_id: String,
+    plugin_label: String,
+    target: String,
+    title: String,
+    preview: String,
+    meta: String,
+}
+
 pub(super) struct Inspector {
     open: HashMap<Page, Tool>,
     pub(super) hidden: bool,
@@ -134,6 +144,8 @@ pub(super) struct Inspector {
     pub(super) port: String,
     pending_terminal_extensions: bool,
     marks: Bookmarks,
+    plugin_marks: VecDeque<PluginBookmark>,
+    next_plugin_mark_id: u64,
     edit: Option<u64>,
     note: Entity<InputState>,
 }
@@ -150,6 +162,8 @@ impl Inspector {
             port: String::new(),
             pending_terminal_extensions: false,
             marks: Bookmarks::default(),
+            plugin_marks: VecDeque::new(),
+            next_plugin_mark_id: 1,
             edit: None,
             note: cx.new(|cx| InputState::new(window, cx).placeholder("输入书签备注")),
         }
@@ -420,6 +434,88 @@ impl Desktop {
         };
         self.notify_event("书签", text, None);
     }
+
+    pub(super) fn add_plugin_mark(
+        &mut self,
+        plugin_id: String,
+        plugin_label: String,
+        target: String,
+        title: String,
+        preview: String,
+        meta: String,
+    ) {
+        let i = &mut self.inspector;
+        if let Some(existing) = i
+            .plugin_marks
+            .iter_mut()
+            .find(|m| m.plugin_id == plugin_id && m.target == target)
+        {
+            existing.title = title;
+            existing.preview = preview;
+            existing.meta = meta;
+            self.notify_event("书签", format!("{plugin_label} · 已更新书签"), None);
+            return;
+        }
+        let id = i.next_plugin_mark_id;
+        i.next_plugin_mark_id = i.next_plugin_mark_id.saturating_add(1);
+        i.plugin_marks.push_front(PluginBookmark {
+            id,
+            plugin_id,
+            plugin_label: plugin_label.clone(),
+            target,
+            title,
+            preview,
+            meta,
+        });
+        i.plugin_marks.truncate(128);
+        self.notify_event("书签", format!("{plugin_label} · 已添加书签"), None);
+    }
+
+    pub(super) fn navigate_plugin_target(
+        &mut self,
+        plugin_id: String,
+        target: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Plugin(plugin_id.clone()) {
+            self.navigate(Page::Plugin(plugin_id.clone()), cx);
+        }
+        if let Err(err) = self.embedded_navigate(&plugin_id, target) {
+            self.message = format!("定位失败：{err}");
+        }
+    }
+
+    fn page_supports_tool(&self, page: &Page, tool: Tool) -> bool {
+        if tool == Tool::Notices {
+            return true;
+        }
+        match page {
+            Page::Terminal => match tool {
+                Tool::Extensions => !self.archive.replaying() && self.has_extensions(),
+                Tool::Notices | Tool::Find | Tool::Runtime | Tool::Highlight | Tool::Marks => true,
+            },
+            Page::Plugin(id) => {
+                let Some(plugin) = self
+                    .plugins
+                    .entries
+                    .iter()
+                    .find(|plugin| plugin.enabled && plugin.id == *id)
+                else {
+                    return false;
+                };
+                let key = match tool {
+                    Tool::Notices => "notice",
+                    Tool::Find => "search",
+                    Tool::Marks => "bookmark",
+                    Tool::Highlight => "highlight",
+                    Tool::Extensions => "extensions",
+                    Tool::Runtime => "runtime",
+                };
+                plugin.inspector.iter().any(|cap| cap == key)
+            }
+            _ => false,
+        }
+    }
     fn locate(&mut self, capture: u64, seq: u64, cx: &mut Context<Self>) {
         if self.events.binary_search_by_key(&seq, |e| e.seq).is_err() {
             self.message = "原始记录已移出缓存".into();
@@ -539,9 +635,107 @@ impl Desktop {
     fn mark_list(&self, cx: &Context<Self>) -> Div {
         let mut list = col()
             .gap_2()
-            .child(muted("保留最近 128 条快照 · 仅本次运行"));
-        if self.inspector.marks.iter().next().is_none() {
-            list = list.child(muted("展开日志行，点击「加书签」保存原始数据。"));
+            .child(muted("全局书签 · 保留最近 128 条快照 · 仅本次运行"));
+        let has_serial = self.inspector.marks.iter().next().is_some();
+        let has_plugin = !self.inspector.plugin_marks.is_empty();
+        if !has_serial && !has_plugin {
+            let hint = if self.page == Page::Terminal {
+                "展开日志行，点击「加书签」保存原始数据。"
+            } else {
+                "在消息卡片上点击「书签」即可保存到此处并随时跳转定位。"
+            };
+            list = list.child(muted(hint));
+            return list;
+        }
+        // Show plugin bookmarks (active plugin first when viewing a plugin tab).
+        let active_plugin = match &self.page {
+            Page::Plugin(id) => Some(id.as_str()),
+            _ => None,
+        };
+        let mut ordered_plugin_marks: Vec<&PluginBookmark> =
+            self.inspector.plugin_marks.iter().collect();
+        if let Some(active_id) = active_plugin {
+            ordered_plugin_marks.sort_by_key(|m| usize::from(m.plugin_id != active_id));
+        }
+        for pm in ordered_plugin_marks {
+            let id = pm.id;
+            let plugin_id = pm.plugin_id.clone();
+            let target = pm.target.clone();
+            let copy_text = if pm.preview.is_empty() {
+                pm.title.clone()
+            } else {
+                pm.preview.clone()
+            };
+            list = list.child(
+                card()
+                    .id(("plugin-mark", id as usize))
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x2b4028))
+                                    .text_color(rgb(GREEN))
+                                    .text_size(px(11.))
+                                    .child(pm.plugin_label.clone()),
+                            )
+                            .when(!pm.meta.is_empty(), |d| d.child(muted(pm.meta.clone()))),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_color(rgb(BLUE))
+                            .truncate()
+                            .child(pm.title.clone()),
+                    )
+                    .when(!pm.preview.is_empty(), |d| {
+                        d.child(div().truncate().child(pm.preview.clone()))
+                    })
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(Self::segment(
+                                cx,
+                                SharedString::from(format!("pm-go-{id}")),
+                                "定位",
+                                false,
+                                true,
+                                move |s, _, cx| {
+                                    s.navigate_plugin_target(
+                                        plugin_id.clone(),
+                                        target.clone(),
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(Self::segment(
+                                cx,
+                                SharedString::from(format!("pm-copy-{id}")),
+                                "复制",
+                                false,
+                                true,
+                                move |s, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    s.message = "已复制书签内容".into();
+                                },
+                            ))
+                            .child(Self::segment(
+                                cx,
+                                SharedString::from(format!("pm-del-{id}")),
+                                "删除",
+                                false,
+                                true,
+                                move |s, _, _| {
+                                    s.inspector.plugin_marks.retain(|m| m.id != id);
+                                },
+                            )),
+                    ),
+            );
         }
         for m in self.inspector.marks.iter() {
             let id = m.id;
@@ -775,14 +969,12 @@ impl Desktop {
     /// An overlay pane still covers the same strip on the right of `middle`, so
     /// embedded plugin windows reserve it either way.
     pub(super) fn inspector_pane_width(&self, page: &Page, viewport: Pixels) -> Pixels {
-        let has_ext =
-            self.page == Page::Terminal && !self.archive.replaying() && self.has_extensions();
         let open = self
             .inspector
             .open
             .get(page)
             .copied()
-            .filter(|t| !self.inspector.hidden && (*t != Tool::Extensions || has_ext));
+            .filter(|t| !self.inspector.hidden && self.page_supports_tool(page, *t));
         if open.is_none() {
             return px(0.);
         }
@@ -806,8 +998,6 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let has_ext =
-            self.page == Page::Terminal && !self.archive.replaying() && self.has_extensions();
         let hidden = self.inspector.hidden;
         let pane_width = self.inspector.width;
         let open = self
@@ -815,9 +1005,9 @@ impl Desktop {
             .open
             .get(&self.page)
             .copied()
-            .filter(|t| !hidden && (*t != Tool::Extensions || has_ext));
+            .filter(|t| !hidden && self.page_supports_tool(&self.page, *t));
         let unread = self.inspector.unread_count();
-        let marks_count = self.inspector.marks.iter().count();
+        let marks_count = self.inspector.marks.iter().count() + self.inspector.plugin_marks.len();
         let bubble_present = self.inspector.notices.bubble.is_some();
         let bubble = self
             .inspector
@@ -825,13 +1015,14 @@ impl Desktop {
             .bubble
             .as_ref()
             .map(|bubble| (bubble.id, bubble.text.clone()));
+        let icon_only = self.icon_only_menu;
         let mut rail = col()
             .id("inspector-rail")
             .overflow_y_scroll()
-            .w(px(48.))
+            .w(if icon_only { px(38.) } else { px(48.) })
             .flex_shrink_0()
             .pt_2()
-            .gap_2()
+            .gap(if icon_only { px(6.) } else { px(8.) })
             .items_center()
             .bg(rgb(PANEL))
             .border_l_1()
@@ -844,20 +1035,23 @@ impl Desktop {
             (Tool::Highlight, "highlighter", 0),
             (Tool::Marks, "bookmark", marks_count),
         ] {
-            if tool == Tool::Extensions && !has_ext {
-                continue;
-            }
-            if tool != Tool::Notices && self.page != Page::Terminal {
+            if !self.page_supports_tool(&self.page, tool) {
                 continue;
             }
             let active = open == Some(tool);
+            let tip = SharedString::from(if badge > 0 {
+                format!("{} ({badge})", tool.title())
+            } else {
+                tool.title().to_string()
+            });
             rail = rail.child(
                 col()
                     .id(tool.title())
                     .items_center()
-                    .w(px(42.))
-                    .py_2()
-                    .gap_1()
+                    .justify_center()
+                    .w(if icon_only { px(32.) } else { px(42.) })
+                    .when(icon_only, |d| d.h(px(34.)))
+                    .when(!icon_only, |d| d.py_2().gap_1())
                     .rounded_md()
                     .cursor_pointer()
                     .when(active, |d| d.bg(rgb(0x2b4028)))
@@ -869,20 +1063,20 @@ impl Desktop {
                     .child(
                         div()
                             .relative()
-                            .w(px(38.))
+                            .w(if icon_only { px(28.) } else { px(38.) })
                             .h(px(22.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(icon(image).text_color(rgb(if active { GREEN } else { TEXT })))
-                            .when(tool == Tool::Notices && badge > 0, |d| {
+                            .when((tool == Tool::Notices || icon_only) && badge > 0, |d| {
                                 d.child(
                                     div()
                                         .absolute()
                                         .top(px(-5.))
                                         .right_0()
-                                        .min_w(px(16.))
-                                        .h(px(16.))
+                                        .min_w(px(15.))
+                                        .h(px(15.))
                                         .px_1()
                                         .rounded_full()
                                         .bg(rgb(0x2b4028))
@@ -895,9 +1089,12 @@ impl Desktop {
                                 )
                             }),
                     )
-                    .child(muted(tool.title()))
-                    .when(tool != Tool::Notices && badge > 0, |d| {
+                    .when(!icon_only, |d| d.child(muted(tool.title())))
+                    .when(!icon_only && tool != Tool::Notices && badge > 0, |d| {
                         d.child(muted(badge.to_string()).text_color(rgb(GREEN)))
+                    })
+                    .when(icon_only, |d| {
+                        d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.show_tool(tool);
@@ -934,6 +1131,21 @@ impl Desktop {
                 .flex_shrink_0()
                 .bg(rgb(PANEL))
                 .occlude()
+                .capture_any_mouse_down(cx.listener(|s, ev: &MouseDownEvent, window, cx| {
+                    if ev.button == MouseButton::Right {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    s.plugins.last_host_click = Some(std::time::Instant::now());
+                    s.plugins.pending_host_blur = false;
+                    s.reclaim_host_focus(window);
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                    if !window.default_prevented() {
+                        window.blur(cx);
+                        cx.notify();
+                    }
+                }))
                 .when(overlay, |d| d.absolute().right_0().top_0().shadow_lg())
                 .child(
                     div()

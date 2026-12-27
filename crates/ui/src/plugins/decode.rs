@@ -656,6 +656,10 @@ mod tests {
             enabled: true,
             commands: vec![],
             capabilities: vec![],
+            services: vec![],
+            inspector: vec![],
+            settings: vec![],
+            settings_title: None,
             tab: None,
             groups: vec![],
             serial_extensions: Some(SerialExtensions {

@@ -1,5 +1,27 @@
 use super::*;
 
+#[derive(Clone)]
+struct NavPluginDrag {
+    id: String,
+    label: SharedString,
+}
+
+impl Render for NavPluginDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x243222))
+            .border_1()
+            .border_color(rgb(GREEN))
+            .text_size(px(12.))
+            .text_color(rgb(GREEN))
+            .shadow_lg()
+            .child(self.label.clone())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum NavTarget {
     Terminal,
@@ -8,12 +30,28 @@ pub(super) enum NavTarget {
     Plugins,
 }
 
+#[cfg(test)]
 pub(super) fn nav_order_for(plugins: &[rustcom_plugin_host::Plugin]) -> Vec<NavTarget> {
+    nav_order_with_preference(plugins, &[])
+}
+
+pub(super) fn nav_order_with_preference(
+    plugins: &[rustcom_plugin_host::Plugin],
+    preferred: &[String],
+) -> Vec<NavTarget> {
     let mut order = vec![NavTarget::Terminal];
-    for plugin in plugins
+    let mut tab_plugins: Vec<&rustcom_plugin_host::Plugin> = plugins
         .iter()
         .filter(|plugin| plugin.enabled && plugin.tab.is_some())
-    {
+        .collect();
+    // Apply saved user order for plugins; newly installed plugins append at the end of the plugin section.
+    tab_plugins.sort_by_key(|plugin| {
+        preferred
+            .iter()
+            .position(|id| id == &plugin.id)
+            .unwrap_or(usize::MAX)
+    });
+    for plugin in tab_plugins {
         order.push(NavTarget::Plugin(plugin.id.clone()));
     }
     order.push(NavTarget::History);
@@ -28,6 +66,60 @@ impl Desktop {
 
     pub(super) fn toggle_right_rail(&mut self) {
         self.inspector.hidden = !self.inspector.hidden;
+    }
+
+    pub(crate) fn nav_logical_width(&self) -> f32 {
+        if self.nav_hidden {
+            0.0
+        } else if self.icon_only_menu {
+            48.0
+        } else {
+            72.0
+        }
+    }
+
+    pub(crate) fn rail_logical_width(&self) -> f32 {
+        if self.inspector.hidden {
+            0.0
+        } else if self.icon_only_menu {
+            38.0
+        } else {
+            48.0
+        }
+    }
+
+    pub(super) fn reorder_plugin_nav(&mut self, dragged_id: &str, target_id: &str) {
+        if dragged_id == target_id {
+            return;
+        }
+        let mut current: Vec<String> =
+            nav_order_with_preference(&self.plugins.entries, &self.plugin_nav_order)
+                .into_iter()
+                .filter_map(|item| match item {
+                    NavTarget::Plugin(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+        let Some(from_idx) = current.iter().position(|id| id == dragged_id) else {
+            return;
+        };
+        let Some(to_idx) = current.iter().position(|id| id == target_id) else {
+            return;
+        };
+        if from_idx == to_idx {
+            return;
+        }
+        let moved = current.remove(from_idx);
+        current.insert(to_idx, moved);
+        // Preserve any saved IDs of currently disabled/uninstalled plugins at the end.
+        for id in &self.plugin_nav_order {
+            if !current.contains(id) {
+                current.push(id.clone());
+            }
+        }
+        current.truncate(64);
+        self.plugin_nav_order = current;
+        self.flush_preferences();
     }
 
     pub(super) fn navigate(&mut self, mut page: Page, cx: &mut Context<Self>) {
@@ -74,19 +166,23 @@ impl Desktop {
         icon_svg: Option<&str>,
         icon_path: Option<String>,
         active: bool,
+        icon_only: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let color = if active { GREEN } else { DIM };
+        let label: SharedString = label.into();
+        let icon_size = if icon_only { px(20.) } else { px(23.) };
         let icon = match image {
-            Some(data) => svg().data(data).size(px(23.)).text_color(rgb(color)),
+            Some(data) => svg().data(data).size(icon_size).text_color(rgb(color)),
             None if icon_svg.is_some() => plugin_icon(icon_svg, None)
-                .size(px(23.))
+                .size(icon_size)
                 .text_color(rgb(color)),
             None => svg()
                 .path(icon_path.unwrap_or_else(|| "icons/puzzle.svg".into()))
-                .size(px(23.))
+                .size(icon_size)
                 .text_color(rgb(color)),
         };
+        let tip = label.clone();
         col()
             .id(id)
             .flex_shrink_0()
@@ -95,7 +191,7 @@ impl Desktop {
             .justify_center()
             .gap_1()
             .px_1()
-            .h(px(58.))
+            .h(if icon_only { px(40.) } else { px(58.) })
             .cursor_pointer()
             .rounded_lg()
             .text_size(px(12.))
@@ -103,7 +199,12 @@ impl Desktop {
             .when(active, |d| d.bg(rgb(0x243222)))
             .hover(|d| d.bg(rgb(LINE)))
             .child(icon)
-            .child(div().max_w_full().truncate().child(label.into()))
+            .when(!icon_only, |d| {
+                d.child(div().max_w_full().truncate().child(label))
+            })
+            .when(icon_only, |d| {
+                d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
             .on_click(cx.listener(move |s, _, w, cx| {
                 action(s, w, cx);
             }))
@@ -239,7 +340,8 @@ impl Desktop {
             .min_h_0()
             .overflow_y_scroll()
             .gap_2();
-        for target in nav_order_for(&self.plugins.entries) {
+        let icon_only = self.icon_only_menu;
+        for target in nav_order_with_preference(&self.plugins.entries, &self.plugin_nav_order) {
             match target {
                 NavTarget::Terminal => {
                     scroll = scroll.child(Self::nav_item(
@@ -250,6 +352,7 @@ impl Desktop {
                         None,
                         None,
                         self.page == Page::Terminal,
+                        icon_only,
                         |s, _, cx| s.navigate(Page::Terminal, cx),
                     ));
                 }
@@ -262,7 +365,10 @@ impl Desktop {
                     let icon_path = plugin.map(|plugin| plugin_icon_path(plugin.icon.as_deref()));
                     let active = self.page == Page::Plugin(id.clone());
                     let target = Page::Plugin(id.clone());
-                    scroll = scroll.child(Self::nav_item(
+                    let drag_id = id.clone();
+                    let drag_label = SharedString::from(label.clone());
+                    let drop_target = id.clone();
+                    let item = Self::nav_item(
                         cx,
                         SharedString::from(format!("plugin-nav-{id}")),
                         label,
@@ -270,8 +376,24 @@ impl Desktop {
                         icon_svg,
                         icon_path,
                         active,
+                        icon_only,
                         move |s, _, cx| s.navigate(target.clone(), cx),
-                    ));
+                    )
+                    .on_drag(
+                        NavPluginDrag {
+                            id: drag_id,
+                            label: drag_label,
+                        },
+                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                    )
+                    .drag_over::<NavPluginDrag>(|style, _, _, _| {
+                        style.border_t_2().border_color(rgb(GREEN))
+                    })
+                    .on_drop(cx.listener(move |s, drag: &NavPluginDrag, _, cx| {
+                        s.reorder_plugin_nav(&drag.id, &drop_target);
+                        cx.notify();
+                    }));
+                    scroll = scroll.child(item);
                 }
                 NavTarget::History => {
                     scroll = scroll.child(Self::nav_item(
@@ -282,6 +404,7 @@ impl Desktop {
                         None,
                         None,
                         self.page == Page::History,
+                        icon_only,
                         |s, _, cx| s.navigate(Page::History, cx),
                     ));
                 }
@@ -294,19 +417,21 @@ impl Desktop {
                         None,
                         None,
                         self.page == Page::Plugins,
+                        icon_only,
                         |s, _, cx| s.navigate(Page::Plugins, cx),
                     ));
                 }
             }
         }
         col()
-            .w(px(72.))
+            .w(if icon_only { px(48.) } else { px(72.) })
             .flex_shrink_0()
             .bg(rgb(0x0e1014))
             .border_r_1()
             .border_color(rgb(LINE))
-            .p_2()
-            .gap_2()
+            .px(if icon_only { px(5.) } else { px(8.) })
+            .py_2()
+            .gap(if icon_only { px(6.) } else { px(8.) })
             .min_h_0()
             .child(scroll)
             .child(Self::nav_item(
@@ -317,12 +442,19 @@ impl Desktop {
                 None,
                 None,
                 self.page == Page::Settings,
+                icon_only,
                 |s, _, cx| s.navigate(Page::Settings, cx),
             ))
     }
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.plugins.pending_host_blur {
+            self.plugins.pending_host_blur = false;
+            window.defer(cx, |window, cx| {
+                window.blur(cx);
+            });
+        }
         self.appearance.apply(window, cx);
         self.sync_embedded_windows(window, cx);
         let status = self.status_label();
@@ -350,6 +482,21 @@ impl Render for Desktop {
             .text_color(rgb(TEXT))
             .text_size(px(14.))
             .font_family("Microsoft YaHei UI")
+            .capture_any_mouse_down(cx.listener(|s, ev: &MouseDownEvent, window, cx| {
+                if ev.button == MouseButton::Right {
+                    cx.stop_propagation();
+                    return;
+                }
+                s.plugins.last_host_click = Some(std::time::Instant::now());
+                s.plugins.pending_host_blur = false;
+                s.reclaim_host_focus(window);
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                if !window.default_prevented() {
+                    window.blur(cx);
+                    cx.notify();
+                }
+            }))
             .child(
                 TitleBar::new().h(px(46.)).bg(rgb(PANEL)).child(
                     row()
@@ -485,5 +632,87 @@ impl Render for Desktop {
                         "自由滚动"
                     }),
             )
+            .when(self.custom_baud_modal, |root| {
+                root.child(
+                    div()
+                        .id("custom-baud-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0x00000066))
+                        .occlude()
+                        .capture_any_mouse_down(cx.listener(|_, ev: &MouseDownEvent, _, cx| {
+                            if ev.button == MouseButton::Right {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            col()
+                                .w(px(360.))
+                                .p_4()
+                                .gap_3()
+                                .rounded_xl()
+                                .bg(rgb(PANEL))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .shadow_lg()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("添加自定义波特率"),
+                                )
+                                .child(muted(
+                                    "保存至全局设置，串口页及插件均可直接选用（50 ~ 4000000）。",
+                                ))
+                                .child(Input::new(&self.custom_baud_input))
+                                .when_some(self.custom_baud_error.clone(), |c, err| {
+                                    c.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(0xff938b))
+                                            .child(err),
+                                    )
+                                })
+                                .child(
+                                    row()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(Self::button(
+                                            cx,
+                                            "custom-baud-cancel",
+                                            "取消",
+                                            false,
+                                            |s, _, _| {
+                                                s.custom_baud_modal = false;
+                                                s.custom_baud_error = None;
+                                            },
+                                        ))
+                                        .child(Self::button(
+                                            cx,
+                                            "custom-baud-ok",
+                                            "添加并应用",
+                                            true,
+                                            |s, w, cx| {
+                                                let raw =
+                                                    s.custom_baud_input.read(cx).value().to_string();
+                                                match s.add_custom_baud(&raw, true) {
+                                                    Ok(_) => {
+                                                        s.custom_baud_error = None;
+                                                        s.custom_baud_modal = false;
+                                                        s.custom_baud_input.update(cx, |inp, cx| {
+                                                            inp.set_value("", w, cx)
+                                                        });
+                                                    }
+                                                    Err(err) => s.custom_baud_error = Some(err),
+                                                }
+                                            },
+                                        )),
+                                ),
+                        ),
+                )
+            })
     }
 }

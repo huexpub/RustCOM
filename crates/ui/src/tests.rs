@@ -51,6 +51,10 @@ fn plugin(
         enabled,
         commands,
         capabilities: capabilities.iter().map(|c| (*c).into()).collect(),
+        services: vec![],
+        inspector: vec![],
+        settings: vec![],
+        settings_title: None,
         tab: Some(name.into()),
         groups,
     }

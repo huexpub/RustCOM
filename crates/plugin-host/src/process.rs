@@ -39,6 +39,8 @@ pub(super) async fn execute(
     panels: mpsc::Sender<Panel>,
     mut stop: oneshot::Receiver<()>,
     log: PathBuf,
+    settings_json: Option<String>,
+    app_dir: PathBuf,
 ) -> Result<String, String> {
     let path = entry.verify()?;
     if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -47,6 +49,14 @@ pub(super) async fn execute(
     let mut cmd = Command::new(path);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd.env("RUSTCOM_APP_DATA_DIR", &app_dir);
+    cmd.env(
+        "RUSTCOM_PLUGIN_DATA_DIR",
+        app_dir.join("plugin-data").join(&entry.manifest.id),
+    );
+    if let Some(json) = settings_json {
+        cmd.env("RUSTCOM_PLUGIN_SETTINGS", json);
+    }
     let mut child = cmd
         .current_dir(&entry.source)
         .kill_on_drop(true)
@@ -434,6 +444,19 @@ pub(super) enum UiEventRequest {
     Panel {
         panel: Panel,
     },
+    Search {
+        request: u64,
+        query: String,
+        regex: bool,
+        case_sensitive: bool,
+        direction: Option<bool>,
+    },
+    Navigate {
+        target: String,
+    },
+    Focus {
+        focused: bool,
+    },
 }
 
 fn ui_registration_allowed(entry: &Entry, registration: &str) -> bool {
@@ -498,11 +521,21 @@ pub(super) async fn ui_session(
     mut requests: mpsc::UnboundedReceiver<UiEventRequest>,
     updates: std::sync::mpsc::Sender<crate::RuntimeUiEvent>,
     mut stop: oneshot::Receiver<()>,
+    settings_json: Option<String>,
+    app_dir: PathBuf,
 ) -> Result<(), String> {
     let path = entry.verify()?;
     let mut cmd = Command::new(path);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
+    cmd.env("RUSTCOM_APP_DATA_DIR", &app_dir);
+    cmd.env(
+        "RUSTCOM_PLUGIN_DATA_DIR",
+        app_dir.join("plugin-data").join(&entry.manifest.id),
+    );
+    if let Some(json) = settings_json {
+        cmd.env("RUSTCOM_PLUGIN_SETTINGS", json);
+    }
     let mut child = cmd
         .current_dir(&entry.source)
         .kill_on_drop(true)
@@ -742,6 +775,55 @@ fn embedded_host_action(
                 return Err("嵌入式 UI 请求了无效的波特率".into());
             }
         }
+        UiHostAction::Bookmark {
+            target,
+            title,
+            preview,
+            meta,
+        } => {
+            if target.trim().is_empty()
+                || target.len() > 256
+                || title.trim().is_empty()
+                || title.len() > 256
+                || preview.len() > 512
+                || meta.len() > 256
+            {
+                return Err("嵌入式 UI 请求了无效的书签内容".into());
+            }
+        }
+        UiHostAction::LogStart { session, ext } => {
+            if session.trim().is_empty()
+                || session.len() > 64
+                || session.chars().any(char::is_control)
+            {
+                return Err("嵌入式 UI 请求了无效的日志会话名称".into());
+            }
+            if let Some(ext) = ext.as_deref()
+                && !matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "log" | "jsonl" | "txt" | "csv"
+                )
+            {
+                return Err("嵌入式 UI 请求了不支持的日志文件后缀".into());
+            }
+        }
+        UiHostAction::LogWrite { session, content } => {
+            if session.trim().is_empty()
+                || session.len() > 64
+                || session.chars().any(char::is_control)
+                || content.len() > 32 * 1024
+            {
+                return Err("嵌入式 UI 提交了无效或过长的日志内容".into());
+            }
+        }
+        UiHostAction::LogStop { session } => {
+            if session.trim().is_empty()
+                || session.len() > 64
+                || session.chars().any(char::is_control)
+            {
+                return Err("嵌入式 UI 请求了无效的日志会话名称".into());
+            }
+        }
         _ => {}
     }
     let _ = updates.send(crate::RuntimeUiEvent::HostAction {
@@ -848,6 +930,22 @@ fn embedded_response(
             request,
             action,
         } => embedded_host_action(&entry.manifest.id, request, action, updates),
+        Response::UiSearchResult {
+            request,
+            total,
+            mut hits,
+            error,
+        } => {
+            hits.truncate(100);
+            let _ = updates.send(crate::RuntimeUiEvent::SearchResult {
+                plugin: entry.manifest.id.clone(),
+                request,
+                total,
+                hits,
+                error,
+            });
+            Ok(())
+        }
         other => Err(format!("嵌入式 UI 返回了意外响应：{other:?}")),
     }
 }
@@ -860,12 +958,22 @@ pub(super) async fn embedded_ui_session(
     mut requests: mpsc::UnboundedReceiver<UiEventRequest>,
     updates: std::sync::mpsc::Sender<crate::RuntimeUiEvent>,
     mut stop: oneshot::Receiver<()>,
+    settings_json: Option<String>,
+    app_dir: PathBuf,
 ) -> Result<(), String> {
     let path = entry.verify()?;
     let mut cmd = Command::new(path);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     cmd.env("RUSTCOM_PLUGIN_UI_MODE", "embedded_window");
+    cmd.env("RUSTCOM_APP_DATA_DIR", &app_dir);
+    cmd.env(
+        "RUSTCOM_PLUGIN_DATA_DIR",
+        app_dir.join("plugin-data").join(&entry.manifest.id),
+    );
+    if let Some(json) = settings_json {
+        cmd.env("RUSTCOM_PLUGIN_SETTINGS", json);
+    }
     let mut child = cmd
         .current_dir(&entry.source)
         .kill_on_drop(true)
@@ -1015,6 +1123,22 @@ pub(super) async fn embedded_ui_session(
                         id,
                         panel: fit_panel(id, panel),
                     },
+                    UiEventRequest::Search {
+                        request,
+                        query,
+                        regex,
+                        case_sensitive,
+                        direction,
+                    } => Request::UiSearch {
+                        id,
+                        request,
+                        query,
+                        regex,
+                        case_sensitive,
+                        direction,
+                    },
+                    UiEventRequest::Navigate { target } => Request::UiNavigate { id, target },
+                    UiEventRequest::Focus { focused } => Request::UiFocus { id, focused },
                 };
                 if let Err(message) = send(&mut tx, &message).await {
                     let _ = updates.send(crate::RuntimeUiEvent::Error {

@@ -212,6 +212,7 @@ fn describe_capability(capability: &str) -> String {
         "serial.configure" => "临时调整波特率、清空接收缓冲区".into(),
         "ui.runtime" => "运行时 UI 更新".into(),
         "ui.embedded" => "插件自有窗口 UI".into(),
+        "logfs" => "写入统一日志 (logfs)".into(),
         other => other.to_string(),
     }
 }
@@ -239,6 +240,9 @@ pub(crate) fn preview_permission_labels(preview: &PackagePreview) -> Vec<String>
     }
     if allows("serial.configure") {
         labels.push("临时调整波特率、清空接收缓冲区".into());
+    }
+    if allows("logfs") {
+        labels.push("写入统一日志 (logfs)".into());
     }
     if labels.is_empty() {
         labels.push("无额外权限".into());
@@ -328,7 +332,7 @@ impl PackagePrompt {
 }
 
 pub(super) struct PluginPage {
-    host: Option<Host>,
+    pub(super) host: Option<Host>,
     pub(crate) tools: rustcom_plugin_ui::Tools,
     ports: BTreeMap<String, ports::PluginPortState>,
     extensions: extensions::Extensions,
@@ -352,6 +356,8 @@ pub(super) struct PluginPage {
     pub(crate) embedded_windows: BTreeMap<String, embedded::EmbeddedWindow>,
     pub(crate) embedded_rects: BTreeMap<String, (i32, i32, i32, i32)>,
     pub(crate) embedded_visible: BTreeMap<String, bool>,
+    pub(crate) pending_host_blur: bool,
+    pub(crate) last_host_click: Option<std::time::Instant>,
     /// Last host capability state pushed to each embedded plugin UI.
     pub(crate) embedded_states: BTreeMap<String, rustcom_plugin_host::UiHostState>,
 }
@@ -387,6 +393,8 @@ impl PluginPage {
             embedded_windows: BTreeMap::new(),
             embedded_rects: BTreeMap::new(),
             embedded_visible: BTreeMap::new(),
+            pending_host_blur: false,
+            last_host_click: None,
             embedded_states: BTreeMap::new(),
         }
     }

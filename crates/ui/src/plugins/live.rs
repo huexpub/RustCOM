@@ -209,6 +209,16 @@ impl Desktop {
                             );
                         }
                     }
+                    rustcom_plugin_host::RuntimeUiEvent::SearchResult {
+                        plugin,
+                        request,
+                        total,
+                        hits,
+                        error,
+                    } => {
+                        self.find
+                            .apply_plugin_result(plugin, request, total, hits, error);
+                    }
                     rustcom_plugin_host::RuntimeUiEvent::Error { plugin, message } => {
                         let embedded = self.plugins.entries.iter().any(|p| {
                             p.id == plugin

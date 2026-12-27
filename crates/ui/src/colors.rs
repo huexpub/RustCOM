@@ -237,6 +237,7 @@ impl Desktop {
         self.colors.engine = engine;
         self.find.reset();
         self.refresh_colors();
+        self.refresh_embedded_states(&[]);
         Ok(())
     }
     /// Temporarily apply highlight settings in memory (e.g. while replaying an
@@ -249,6 +250,7 @@ impl Desktop {
         self.colors.engine = engine;
         self.find.reset();
         self.refresh_colors();
+        self.refresh_embedded_states(&[]);
         Ok(())
     }
 }
