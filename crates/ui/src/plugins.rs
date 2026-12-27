@@ -476,7 +476,7 @@ impl PluginPage {
         changed
     }
 
-    pub(super) fn update_sources(&self) -> Vec<(String, String, String)> {
+    pub(super) fn update_sources(&self) -> Vec<rustcom_plugin_host::PluginUpdateSource> {
         self.host
             .as_ref()
             .map(Host::update_sources)
@@ -752,7 +752,7 @@ impl Desktop {
         .detach();
     }
 
-    fn inspect_package(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn inspect_package(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.plugins.busy {
             return;
         }
@@ -1431,6 +1431,23 @@ impl Desktop {
                     .child(if enabled { "已启用" } else { "已禁用" }),
             )
             .child(div().flex_1());
+        if let Some(rel) = self.updates.plugin_release(&plugin.id) {
+            let pid = plugin.id.clone();
+            let downloading = self.updates.plugin_downloading(&pid);
+            let label = if downloading {
+                "下载中…".to_string()
+            } else {
+                format!("更新至 v{}", rel.version)
+            };
+            header = header.child(Self::segment(
+                cx,
+                ("plugin-row-update", i),
+                label,
+                true,
+                !downloading && editable,
+                move |s, _, cx| s.download_plugin_update(pid.clone(), cx),
+            ));
+        }
         if enabled && plugin.tab.is_some() {
             header = header.child(Self::segment(
                 cx,

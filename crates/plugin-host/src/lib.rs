@@ -180,14 +180,27 @@ pub struct Host {
     extension_completed: Vec<ExtensionOutcome>,
     plugin_settings: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginUpdateSource {
+    pub id: String,
+    pub version: String,
+    pub url: String,
+    pub token: Option<String>,
+}
+
 impl Host {
-    pub fn update_sources(&self) -> Vec<(String, String, String)> {
+    pub fn update_sources(&self) -> Vec<PluginUpdateSource> {
         self.entries
             .iter()
             .filter(|entry| entry.enabled && self.allowed(entry))
             .filter_map(|entry| {
                 let m = &entry.manifest;
-                Some((m.id.clone(), m.version.clone(), m.update_url.clone()?))
+                Some(PluginUpdateSource {
+                    id: m.id.clone(),
+                    version: m.version.clone(),
+                    url: m.update_url.clone()?,
+                    token: m.update_token.clone(),
+                })
             })
             .collect()
     }

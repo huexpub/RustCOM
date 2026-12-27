@@ -891,3 +891,20 @@ RustCOM 右侧工具栏（通知、搜索、扩展、运行、高亮、书签）
 - **宿主下发方式**：
   1. **环境变量 `RUSTCOM_PLUGIN_SETTINGS`**：宿主启动任意命令、服务（如 `tts.speak`）、观察进程或嵌入式 UI 时，均会注入合并默认值后的紧凑 JSON 对象（如 `{"rate":"2","volume":"100","notify_enabled":"true"}`），无 Tab 插件无需额外 IPC 即可读取。
   2. **实时推送 `UiHostState.settings`**：嵌入式 UI 插件除启动环境变量外，用户在「全局设置」修改参数时还会实时收到新的 `UiHostState.settings` 键值表。
+
+## 18. 插件在线更新（GitHub / Gitea Release）
+
+插件只需在 `plugin.json` 中声明仓库 HTTPS 地址 `update_url`（以及私有仓库可选的只读 `update_token`），即可接入宿主「更新中心」与「插件管理」的一键更新：
+
+```json
+{
+  "update_url": "https://git.your-domain.com/owner/repo",
+  "update_token": "readonly_access_token_optional"
+}
+```
+
+- **自动识别规则**：
+  - `https://github.com/<owner>/<repo>` → 自动请求 `https://api.github.com/repos/<owner>/<repo>/releases/latest`
+  - `https://<gitea-host>/<owner>/<repo>` → 自动请求 `https://<gitea-host>/api/v1/repos/<owner>/<repo>/releases/latest`
+- **发布规范**：在对应仓库发布正式 Release（非草稿/预发布），Tag 使用 SemVer（如 `v0.2.0` 或 `0.2.0`），并在 Release 附件中上传打包好的 `.rcom-plugin` 文件（推荐命名 `<plugin_id>-<version>.rcom-plugin`）。
+- **安全保障**：`update_token` 仅向同域 HTTPS 发送 `Authorization: token ...`（跨站重定向自动拦截不转发），且下载后的 `.rcom-plugin` 仍须经宿主统一的 Ed25519 签名与权限变更确认后才会安装。

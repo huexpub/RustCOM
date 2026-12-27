@@ -147,6 +147,9 @@ pub struct SettingSpec {
 pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_url: Option<String>,
+    /// Optional read-only access token for private GitHub/Gitea release checks & downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_token: Option<String>,
     pub schema: u32,
     pub id: String,
     pub name: String,
@@ -272,6 +275,17 @@ fn valid_icon_svg(value: &str) -> bool {
     }
     true
 }
+pub fn valid_version(value: &str) -> bool {
+    if semver::Version::parse(value).is_ok() {
+        return true;
+    }
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl Manifest {
     pub fn tab_label(&self) -> Option<&str> {
         self.tab.as_deref()
@@ -295,12 +309,23 @@ impl Manifest {
                 return Err("更新地址必须为不含凭据和片段的 HTTPS URL".into());
             }
         }
+        if let Some(token) = &self.update_token {
+            if token.is_empty()
+                || token.len() > 256
+                || token.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err("update_token 必须为 1..=256 个非空白可见字符".into());
+            }
+            if self.update_url.is_none() {
+                return Err("声明 update_token 时必须同时声明 update_url".into());
+            }
+        }
         if self.schema != 1 || self.api_min > self.protocol() || self.protocol() < API {
             return Err("插件清单或 API 版本不兼容".into());
         }
         if !identifier(&self.id)
             || !label(&self.name)
-            || semver::Version::parse(&self.version).is_err()
+            || !valid_version(&self.version)
             || !text_ok(&self.description, 256)
             || self.icon.as_deref().is_some_and(|icon| !icon_name(icon))
             || self
@@ -787,6 +812,7 @@ mod tests {
     fn manifest(api: (u32, u32), capabilities: &[&str], serial_command: bool) -> Manifest {
         Manifest {
             update_url: None,
+            update_token: None,
             schema: 1,
             id: "test.mod".into(),
             name: "Test".into(),

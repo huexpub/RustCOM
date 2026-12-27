@@ -1,7 +1,11 @@
 use super::*;
 use reqwest::blocking::Client;
-use rustcom_plugin_host::updates::{
-    self as feed, MAX_FEED, MAX_RELEASE_JSON, MainRelease, Release,
+use rustcom_plugin_host::{
+    PluginUpdateSource,
+    updates::{
+        self as feed, MAX_FEED, MAX_RELEASE_JSON, MainRelease, PluginRelease, Release,
+        ReleaseEndpoint,
+    },
 };
 use std::{
     fs::{self, File},
@@ -18,7 +22,7 @@ pub(super) const MAIN_RELEASE_API: &str = match option_env!("RUSTCOM_RELEASE_API
     None => "https://api.github.com/repos/huexpub/RustCOM/releases/latest",
 };
 
-type Sources = Vec<(String, String, String)>;
+type Sources = Vec<PluginUpdateSource>;
 #[derive(Default)]
 pub(super) struct Center {
     pub automatic: bool,
@@ -28,7 +32,18 @@ pub(super) struct Center {
     available: Option<MainRelease>,
     staged: Option<Staged>,
     plugins: Vec<String>,
+    plugin_releases: HashMap<String, (PluginRelease, Option<String>)>,
+    plugin_downloading: Option<String>,
+    plugin_temp_dirs: Vec<tempfile::TempDir>,
     epoch: u64,
+}
+impl Center {
+    pub(super) fn plugin_release(&self, id: &str) -> Option<&PluginRelease> {
+        self.plugin_releases.get(id).map(|(rel, _)| rel)
+    }
+    pub(super) fn plugin_downloading(&self, id: &str) -> bool {
+        self.plugin_downloading.as_deref() == Some(id)
+    }
 }
 struct Staged {
     path: PathBuf,
@@ -40,20 +55,41 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 fn get(url: &str, timeout: u64) -> Result<impl Read, String> {
-    let url = feed::https(url)?;
-    let api = url.host_str() == Some("api.github.com");
+    get_with_token(url, None, timeout)
+}
+
+fn get_with_token(url: &str, token: Option<&str>, timeout: u64) -> Result<impl Read, String> {
+    let parsed = feed::https(url)?;
+    let origin_host = parsed.host_str().map(str::to_ascii_lowercase);
+    let api = origin_host.as_deref() == Some("api.github.com");
+    let has_token = token.is_some_and(|t| !t.is_empty());
+    let redirect_host = origin_host.clone();
     let client = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(timeout))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.stop()
+            } else if has_token
+                && attempt.url().host_str().map(str::to_ascii_lowercase) != redirect_host
+            {
+                // Never forward an Authorization token across cross-origin redirects.
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(err)?;
     let mut request = client
-        .get(url)
+        .get(parsed)
         .header(reqwest::header::USER_AGENT, "RustCOM");
     if api {
         request = request.header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    }
+    if let Some(tok) = token.filter(|t| !t.is_empty()) {
+        request = request.header(reqwest::header::AUTHORIZATION, format!("token {tok}"));
     }
     let response = request.send().map_err(|e| err(e.without_url()))?;
     if !response.status().is_success() {
@@ -64,6 +100,46 @@ fn get(url: &str, timeout: u64) -> Result<impl Read, String> {
         return Err(format!("HTTP {status}"));
     }
     Ok(response)
+}
+
+fn fetch_plugin_release(source: &PluginUpdateSource) -> Result<Option<PluginRelease>, String> {
+    let token = source.token.as_deref();
+    match feed::resolve_release_api(&source.url)? {
+        ReleaseEndpoint::GitRelease(api_url) => {
+            let mut data = Vec::new();
+            get_with_token(&api_url, token, 10)?
+                .take(MAX_RELEASE_JSON + 1)
+                .read_to_end(&mut data)
+                .map_err(err)?;
+            PluginRelease::check_git_release(&data, &source.id, &source.version)
+        }
+        ReleaseEndpoint::SignedFeed(feed_url) => {
+            let input = get_with_token(&feed_url, token, 10)?;
+            signed_feed(input, &format!("plugin:{}", source.id), &source.version)
+                .map(|opt| opt.map(|rel| PluginRelease::from_signed_feed(&source.id, rel)))
+        }
+    }
+}
+
+fn stage_plugin_release(
+    release: &PluginRelease,
+    token: Option<&str>,
+) -> Result<(PathBuf, tempfile::TempDir), String> {
+    let input = get_with_token(&release.url, token, 180)?;
+    let dir = tempfile::tempdir().map_err(err)?;
+    let safe_id: String = release
+        .plugin_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let path = dir.path().join(format!("{safe_id}-{}.rcom-plugin", release.version));
+    let mut out = File::create_new(&path).map_err(err)?;
+    io::copy(&mut input.take(release.size + 1), &mut out).map_err(err)?;
+    out.sync_all().map_err(err)?;
+    drop(out);
+    let mut check_file = File::open(&path).map_err(err)?;
+    release.verify_file(&mut check_file)?;
+    Ok((path, dir))
 }
 
 fn signed_feed(input: impl Read, target: &str, current: &str) -> Result<Option<Release>, String> {
@@ -124,12 +200,13 @@ fn local_report(path: &Path, sources: &Sources) -> Result<Report, String> {
     let Some(id) = release.target.strip_prefix("plugin:") else {
         return Err("主程序更新直接检查 GitHub Release，无需本地清单".into());
     };
-    let (_, current, _) = sources
+    let source = sources
         .iter()
-        .find(|(name, _, _)| name == id)
+        .find(|s| s.id == id)
         .ok_or("请先安装并启用声明更新地址的对应插件")?;
-    let result = Release::check(&data, &release.target, current)?;
-    Ok(Report::Plugin(plugin_result(id, current, Ok(result))))
+    let result = Release::check(&data, &release.target, &source.version)?
+        .map(|rel| PluginRelease::from_signed_feed(id, rel));
+    Ok(Report::Plugin(plugin_result(id, &source.version, Ok(&result))))
 }
 
 fn stage(release: &MainRelease) -> Result<Staged, String> {
@@ -156,13 +233,20 @@ fn stage(release: &MainRelease) -> Result<Staged, String> {
     })
 }
 
-fn plugin_result(id: &str, current: &str, result: Result<Option<Release>, String>) -> String {
+fn plugin_result(
+    id: &str,
+    current: &str,
+    result: Result<&Option<PluginRelease>, &String>,
+) -> String {
     match result {
-        Ok(Some(new)) => format!(
-            "{id}   {current} → {}   有新版，请在插件页安装签名包",
-            new.version
-        ),
-        Ok(None) => format!("{id}   {current}   已是最新"),
+        Ok(Some(new)) => {
+            if new.notes.is_empty() {
+                format!("{id}   v{current} → v{}   有新版可用", new.version)
+            } else {
+                format!("{id}   v{current} → v{}   {}", new.version, new.notes)
+            }
+        }
+        Ok(None) => format!("{id}   v{current}   已是最新"),
         Err(e) => format!("{id}   检查失败 · {e}"),
     }
 }
@@ -171,6 +255,42 @@ impl Desktop {
     pub(super) fn invalidate_plugin_updates(&mut self) {
         self.updates.epoch = self.updates.epoch.wrapping_add(1);
         self.updates.plugins.clear();
+        self.updates.plugin_releases.clear();
+    }
+
+    pub(super) fn download_plugin_update(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.updates.plugin_downloading.is_some() || self.plugins.busy {
+            return;
+        }
+        let Some((release, token)) = self.updates.plugin_releases.get(&plugin_id).cloned() else {
+            return;
+        };
+        self.updates.plugin_downloading = Some(plugin_id.clone());
+        self.updates.message = format!("正在下载插件 {plugin_id} v{}…", release.version);
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            stage_plugin_release(&release, token.as_deref())
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |s, cx| {
+                s.updates.plugin_downloading = None;
+                match result {
+                    Ok((path, dir)) => {
+                        s.updates.plugin_temp_dirs.push(dir);
+                        s.updates.message = format!("插件 {plugin_id} 下载校验完成，正在打开安装预览…");
+                        s.navigate(Page::Plugins, cx);
+                        s.inspect_package(path, cx);
+                    }
+                    Err(err) => {
+                        s.updates.message = format!("插件 {plugin_id} 下载失败 · {err}");
+                        s.notify_event("更新中心", s.updates.message.clone(), None);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn check_updates(&mut self, local: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -229,6 +349,7 @@ impl Desktop {
 
     fn check_plugin_updates(&mut self, sources: Sources, epoch: u64, cx: &mut Context<Self>) {
         self.updates.plugins.clear();
+        self.updates.plugin_releases.clear();
         if sources.is_empty() {
             return;
         }
@@ -237,8 +358,7 @@ impl Desktop {
             .push(format!("正在检查 {} 个插件…", sources.len()));
         cx.spawn(async move |weak, cx| {
             let mut count = 0;
-            for (id, version, url) in sources {
-                let source = (id.clone(), version.clone(), url.clone());
+            for source in sources {
                 if !weak
                     .update(cx, |s, _| {
                         s.updates.epoch == epoch && s.plugins.update_sources().contains(&source)
@@ -247,13 +367,13 @@ impl Desktop {
                 {
                     break;
                 }
+                let src_clone = source.clone();
                 let task = cx.background_spawn(async move {
-                    let result = get(&url, 8)
-                        .and_then(|input| signed_feed(input, &format!("plugin:{id}"), &version));
-                    let found = matches!(result, Ok(Some(_)));
-                    (plugin_result(&id, &version, result), found)
+                    let result = fetch_plugin_release(&src_clone);
+                    let line = plugin_result(&src_clone.id, &src_clone.version, result.as_ref());
+                    (line, result.ok().flatten())
                 });
-                let (line, found) = task.await;
+                let (line, release) = task.await;
                 let _ = weak.update(cx, |s, cx| {
                     if s.updates.epoch != epoch || !s.plugins.update_sources().contains(&source) {
                         return;
@@ -262,8 +382,11 @@ impl Desktop {
                         s.updates.plugins.clear();
                     }
                     count += 1;
-                    if found {
+                    if let Some(rel) = release {
                         s.notify_event("更新中心", line.clone(), None);
+                        s.updates
+                            .plugin_releases
+                            .insert(source.id.clone(), (rel, source.token.clone()));
                     }
                     s.updates.plugins.push(line);
                     cx.notify();
@@ -411,7 +534,43 @@ impl Desktop {
             .child(muted(state.message.clone()))
             .child(div().h(px(1.)).bg(rgb(LINE)))
             .child("插件更新")
-            .child(muted("仅检查已启用且声明更新地址的插件，不自动安装。"))
+            .child(muted(
+                "仅检查已启用且声明 GitHub / Gitea 仓库更新地址的插件，下载后仍须经签名与权限确认。",
+            ))
+            .when(!state.plugin_releases.is_empty(), |c| {
+                let mut rows = col().gap_2();
+                let mut items: Vec<&PluginRelease> =
+                    state.plugin_releases.values().map(|(r, _)| r).collect();
+                items.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+                for (idx, rel) in items.into_iter().enumerate() {
+                    let pid = rel.plugin_id.clone();
+                    let downloading = state.plugin_downloading(&pid);
+                    rows = rows.child(
+                        row()
+                            .justify_between()
+                            .py_1p5()
+                            .px_3()
+                            .rounded_md()
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                col()
+                                    .gap_0p5()
+                                    .child(format!("{}  ·  v{}", rel.plugin_id, rel.version))
+                                    .when(!rel.notes.is_empty(), |d| d.child(muted(rel.notes.clone()))),
+                            )
+                            .child(Self::button(
+                                cx,
+                                ("plugin-update-dl", idx),
+                                if downloading { "下载中…" } else { "下载并更新" },
+                                !downloading,
+                                move |s, _, cx| s.download_plugin_update(pid.clone(), cx),
+                            )),
+                    );
+                }
+                c.child(rows)
+            })
             .child(
                 col()
                     .id("update-results")
