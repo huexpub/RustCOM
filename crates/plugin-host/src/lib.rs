@@ -29,7 +29,9 @@ use std::thread::JoinHandle;
 mod registry;
 use registry::{Entry, PackageRecord, RollbackTarget};
 use rustcom_plugin_api::MAX_INPUT;
-pub use rustcom_plugin_api::{Command, Field, FieldKind, Group, SettingKind, SettingOption, SettingSpec};
+pub use rustcom_plugin_api::{
+    Command, Field, FieldKind, Group, McpToolSpec, SettingKind, SettingOption, SettingSpec,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +88,7 @@ pub struct Plugin {
     pub inspector: Vec<String>,
     pub settings: Vec<SettingSpec>,
     pub settings_title: Option<String>,
+    pub mcp: Vec<McpToolSpec>,
     /// Dedicated navigation-page label. `None` means the plugin has no own page.
     pub tab: Option<String>,
     pub groups: Vec<Group>,
@@ -337,6 +340,7 @@ impl Host {
                     inspector: m.inspector.clone(),
                     settings: m.settings.clone(),
                     settings_title: m.settings_title.clone(),
+                    mcp: m.mcp.clone(),
                     tab: m.tab.clone(),
                     groups: m.groups.clone(),
                     serial_extensions: e.extensions().cloned(),
@@ -1111,6 +1115,90 @@ impl Host {
             true
         } else {
             false
+        }
+    }
+
+    /// Execute a plugin's declared MCP tool command in a background waiter thread and
+    /// send its result over `reply` without blocking the caller (UI thread).
+    pub fn invoke_mcp_async(
+        &mut self,
+        id: &str,
+        command: &str,
+        input: &str,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+    ) {
+        let result = (|| -> Result<Job, String> {
+            let index = self.index(id)?;
+            let entry = self.entries[index].clone();
+            if !entry.enabled || !self.allowed(&entry) {
+                return Err("插件未启用或未受信任".into());
+            }
+            if input.len() > MAX_INPUT {
+                return Err("输入超过 8192 字节".into());
+            }
+            let cmd = entry
+                .manifest
+                .commands
+                .iter()
+                .find(|c| c.id == command)
+                .ok_or_else(|| "未声明的插件命令".to_string())?;
+            let access = if cmd.serial {
+                Some(self.connected_for(id)?.clone())
+            } else {
+                None
+            };
+            let usb_jtag = access.as_ref().is_some_and(Access::is_usb_serial_jtag);
+            let mut pending = None;
+            let binding = if let Some(access) = access {
+                if cmd.demo_only && !access.is_demo() {
+                    return Err("该命令仅允许在模拟回环使用".into());
+                }
+                if entry.manifest.protocol() >= 6 {
+                    pending = Some((access.generation(), access.is_demo(), access.reserve(id)?));
+                    None
+                } else {
+                    Some((access.generation(), access.is_demo(), access.begin(id)?))
+                }
+            } else {
+                None
+            };
+            let timeout_secs = cmd
+                .timeout_secs
+                .unwrap_or(if cmd.serial { 15 } else { 10 })
+                .min(60);
+            self.sequence += 1;
+            let request = rustcom_plugin_api::Request::Invoke {
+                id: self.sequence,
+                command: command.into(),
+                input: input.into(),
+            };
+            let settings_json = self.settings_json_for(&entry);
+            Job::start_with_ticket(
+                pending,
+                entry,
+                Task::Command {
+                    request,
+                    binding,
+                    usb_jtag,
+                    timeout_secs,
+                },
+                &self.path,
+                None,
+                settings_json,
+            )
+        })();
+        match result {
+            Ok(job) => {
+                let _ = std::thread::Builder::new()
+                    .name(format!("mcp-plugin-{id}"))
+                    .spawn(move || {
+                        let outcome = job.join();
+                        let _ = reply.send(outcome);
+                    });
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
         }
     }
 

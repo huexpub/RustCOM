@@ -55,6 +55,7 @@ fn plugin(
         inspector: vec![],
         settings: vec![],
         settings_title: None,
+        mcp: vec![],
         tab: Some(name.into()),
         groups,
     }
@@ -346,7 +347,7 @@ fn package_preview_labels_changes_and_pending_state() {
     };
     assert_eq!(pending.confirm_label(), "确认安装");
     assert!(pending.version_summary().contains("新安装"));
-    assert!(pending.version_summary().contains("v2.0.0"));
+    assert!(pending.version_summary().contains("2.0.0"));
     assert_eq!(pending.permission_labels(), vec!["读取提交的输入"]);
     assert!(pending.change_lines().is_empty());
     assert!(fresh.needs_permission_confirmation);
@@ -379,7 +380,7 @@ fn package_preview_labels_changes_and_pending_state() {
         preview: upgrade,
     };
     assert_eq!(pending.confirm_label(), "确认升级");
-    assert!(pending.version_summary().contains("v1.0.0 → v2.0.0"));
+    assert!(pending.version_summary().contains("1.0.0 → 2.0.0"));
     assert_eq!(
         pending.permission_labels(),
         vec![

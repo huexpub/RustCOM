@@ -216,7 +216,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let id = id.to_owned();
-        let message = format!("插件已回滚 v{current} → v{target}");
+        let message = format!("插件已回滚 {current} → {target}");
         self.edit_plugins_with(cx, Some(message), move |host| {
             host.rollback(&id).map(|_| ())
         });

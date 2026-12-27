@@ -294,8 +294,8 @@ impl PendingPackage {
 
     pub(crate) fn version_summary(&self) -> String {
         match &self.preview.current_version {
-            Some(current) => format!("升级  v{current} → v{}", self.preview.version),
-            None => format!("新安装  v{}", self.preview.version),
+            Some(current) => format!("升级  {current} → {}", self.preview.version),
+            None => format!("新安装  {}", self.preview.version),
         }
     }
 
@@ -1333,7 +1333,7 @@ impl Desktop {
                     .child(format!("{}（{}）", preview.name, preview.id)),
             )
             .child(muted(format!(
-                "版本  v{}    ·    平台  {}    ·    签名  已通过 Ed25519 校验",
+                "版本  {}    ·    平台  {}    ·    签名  已通过 Ed25519 校验",
                 preview.version, preview.platform
             )))
             .child(
@@ -1423,7 +1423,7 @@ impl Desktop {
                     .truncate()
                     .child(plugin.name.clone()),
             )
-            .child(muted(format!("v{}", plugin.version)))
+            .child(muted(plugin.version.clone()))
             .child(
                 div()
                     .text_size(px(12.))
@@ -1437,7 +1437,7 @@ impl Desktop {
             let label = if downloading {
                 "下载中…".to_string()
             } else {
-                format!("更新至 v{}", rel.version)
+                format!("更新至 {}", rel.version)
             };
             header = header.child(Self::segment(
                 cx,
@@ -1497,7 +1497,7 @@ impl Desktop {
             header = header.child(Self::segment(
                 cx,
                 ("rollback-plugin", i),
-                format!("回滚至 v{target}"),
+                format!("回滚至 {target}"),
                 false,
                 editable,
                 move |s, _, cx| {
@@ -1506,7 +1506,7 @@ impl Desktop {
                     let target = target.clone();
                     s.edit_plugins_with(
                         cx,
-                        Some(format!("插件已回滚 v{current} → v{target}")),
+                        Some(format!("插件已回滚 {current} → {target}")),
                         move |host| host.rollback(&id).map(|_| ()),
                     );
                 },

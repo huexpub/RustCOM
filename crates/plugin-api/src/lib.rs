@@ -31,6 +31,12 @@ pub const MAX_TIMEOUT_SECS: u64 = 900;
 fn is_false(value: &bool) -> bool {
     !*value
 }
+fn is_true(value: &bool) -> bool {
+    *value
+}
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -142,6 +148,20 @@ pub struct SettingSpec {
     pub options: Vec<SettingOption>,
 }
 
+/// Optional MCP tool exposed by a plugin when enabled.
+/// Write tools (`read_only: false`) are further gated by RustCOM's global write permission switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpToolSpec {
+    pub name: String,
+    pub description: String,
+    pub command: String,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -183,6 +203,9 @@ pub struct Manifest {
     /// Optional tab title shown in Global Settings when `settings` is non-empty (up to 16 chars).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_title: Option<String>,
+    /// Optional MCP tools exposed by this plugin through RustCOM's built-in MCP server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<McpToolSpec>,
     pub commands: Vec<Command>,
     /// Ordered page sections. Commands with `group` must reference a declared title.
     #[serde(default)]
@@ -517,6 +540,36 @@ impl Manifest {
         if !groups_valid || !commands_valid {
             return Err("命令分组、输入字段或期限无效，或 ID 重复".into());
         }
+        if !self.mcp.is_empty() {
+            if self.mcp.len() > 16 {
+                return Err("插件 MCP 工具声明过多（最多 16 项）".into());
+            }
+            let mut seen_mcp = HashSet::new();
+            for tool in &self.mcp {
+                if !identifier(&tool.name)
+                    || !seen_mcp.insert(&tool.name)
+                    || tool.description.trim().is_empty()
+                    || !text_ok(&tool.description, 256)
+                {
+                    return Err("插件 MCP 工具名称或描述无效，或名称重复".into());
+                }
+                if !self.commands.iter().any(|c| c.id == tool.command) {
+                    return Err(format!(
+                        "插件 MCP 工具 {} 引用的命令 {} 未在 commands 中声明",
+                        tool.name, tool.command
+                    ));
+                }
+                if let Some(schema) = &tool.input_schema {
+                    if !schema.is_object()
+                        || serde_json::to_string(schema)
+                            .map(|s| s.len() > 8192)
+                            .unwrap_or(true)
+                    {
+                        return Err("插件 MCP 工具 input_schema 必须为不超过 8192 字节的 JSON 对象".into());
+                    }
+                }
+            }
+        }
         let embedded = matches!(self.ui_presentation, UiPresentation::EmbeddedWindow);
         let has_ui = self.ui.is_some() || self.contributes.is_some();
         if has_ui && !self.allows("ui") {
@@ -829,6 +882,7 @@ mod tests {
             inspector: vec![],
             settings: vec![],
             settings_title: None,
+            mcp: vec![],
             commands: vec![Command {
                 id: "check".into(),
                 title: "Check".into(),
@@ -1292,5 +1346,62 @@ mod tests {
         )
         .unwrap();
         assert!(bad_int.validate().is_err());
+    }
+
+    #[test]
+    fn manifest_mcp_schema_validates_and_rejects_invalid() {
+        let valid: Manifest = serde_json::from_str(
+            r#"{
+                "schema": 1,
+                "id": "test.mcp",
+                "name": "MCP Tool",
+                "version": "1.0.0",
+                "api_min": 8,
+                "api_max": 8,
+                "entry": "tool.exe",
+                "capabilities": ["command"],
+                "mcp": [
+                    {
+                        "name": "read_status",
+                        "description": "读取当前插件状态",
+                        "command": "status",
+                        "input_schema": {"type": "object", "properties": {}}
+                    },
+                    {
+                        "name": "send_frame",
+                        "description": "发送一帧数据",
+                        "command": "send",
+                        "read_only": false
+                    }
+                ],
+                "commands": [
+                    {"id": "status", "title": "Status"},
+                    {"id": "send", "title": "Send"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(valid.validate().is_ok());
+        assert!(valid.mcp[0].read_only);
+        assert!(!valid.mcp[1].read_only);
+
+        let missing_cmd: Manifest = serde_json::from_str(
+            r#"{
+                "schema": 1,
+                "id": "test.mcp.bad",
+                "name": "Bad MCP",
+                "version": "1.0.0",
+                "api_min": 8,
+                "api_max": 8,
+                "entry": "tool.exe",
+                "capabilities": ["command"],
+                "mcp": [
+                    {"name": "ghost", "description": "不存在的命令", "command": "missing"}
+                ],
+                "commands": [{"id": "status", "title": "Status"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(missing_cmd.validate().is_err());
     }
 }

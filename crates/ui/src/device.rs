@@ -276,6 +276,7 @@ mod tests {
             inspector: vec![],
             settings: vec![],
             settings_title: None,
+            mcp: vec![],
             tab: Some(id.into()),
             groups: vec![],
             ui_presentation: rustcom_plugin_host::UiPresentation::Schema,

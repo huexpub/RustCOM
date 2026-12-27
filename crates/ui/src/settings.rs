@@ -48,6 +48,7 @@ impl Desktop {
                 SettingsTab::Baud => self.settings_baud(cx),
                 SettingsTab::Display => self.settings_display(cx),
                 SettingsTab::Plugin(pid) => self.settings_plugin_page(pid, cx),
+                SettingsTab::Remote => self.settings_remote(cx),
                 SettingsTab::History => {
                 let mut options = row();
                 for (i, (on, label)) in [(true, "开启"), (false, "关闭")].into_iter().enumerate()
@@ -122,6 +123,12 @@ impl Desktop {
                 SettingsTab::Plugin(pid.clone()),
             ));
         }
+        categories.push((
+            SharedString::from("settings-remote"),
+            "服务".to_string(),
+            active_tab == SettingsTab::Remote,
+            SettingsTab::Remote,
+        ));
         categories.push((
             SharedString::from("settings-appearance"),
             "外观".to_string(),
@@ -484,7 +491,7 @@ impl Desktop {
                         row()
                             .gap_2()
                             .child(div().text_lg().child(title))
-                            .child(muted(format!("{} · v{}", plugin.name, plugin.version))),
+                            .child(muted(format!("{} · {}", plugin.name, plugin.version))),
                     )
                     .child(Self::button(
                         cx,
@@ -529,6 +536,11 @@ impl Desktop {
                 SettingsTab::History,
                 "串口设置 · 历史记录",
                 "新连接默认开启或关闭串口历史自动记录与保存目录",
+            ),
+            (
+                SettingsTab::Remote,
+                "服务 · MCP 与 Web 监控",
+                "开启内置 MCP 接口与移动端 Web 实时日志监控，配置监听端口、局域网访问、只读/写入权限与访问 Token",
             ),
             (
                 SettingsTab::Appearance,
@@ -986,6 +998,382 @@ impl Desktop {
                     .child(muted(
                         "切换会立即重绘文本与 HEX 日志的时间、方向和展开列；不清屏、不改原始字节，CSV 仍导出原始 elapsed_us。设置会自动保存。",
                     )),
+            )
+    }
+
+    fn settings_remote(&self, cx: &Context<Self>) -> Div {
+        let cfg = &self.remote_config;
+        let running = self.remote_service.is_running();
+        let port = cfg.port;
+        let local_mcp = format!("http://127.0.0.1:{port}/mcp");
+        let local_web = format!("http://127.0.0.1:{port}/");
+        let lan_web = self
+            .remote_service
+            .lan_ip
+            .as_deref()
+            .filter(|_| cfg.allow_lan)
+            .map(|ip| format!("http://{ip}:{port}/"));
+        let lan_mcp = self
+            .remote_service
+            .lan_ip
+            .as_deref()
+            .filter(|_| cfg.allow_lan)
+            .map(|ip| format!("http://{ip}:{port}/mcp"));
+        let token = cfg.token.clone();
+        let token_copy = token.clone();
+        let active_host = if cfg.allow_lan {
+            self.remote_service
+                .lan_ip
+                .as_deref()
+                .unwrap_or("127.0.0.1")
+        } else {
+            "127.0.0.1"
+        };
+        let mcp_copy = format!("http://{active_host}:{port}/mcp");
+        let web_copy = format!("http://{active_host}:{port}/");
+        let plugin_mcp_count: usize = self
+            .plugins
+            .entries
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.mcp.len())
+            .sum();
+
+        col()
+            .gap_3()
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        col()
+                            .gap_0p5()
+                            .child(div().text_lg().child("服务（MCP 与 Web 监控）"))
+                            .child(muted(
+                                "内置轻量 HTTP 服务，同时向外部 AI 客户端提供标准 MCP 接口，并向桌面/手机浏览器提供实时串口监控页面。",
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap_1p5()
+                            .child(Self::button(
+                                cx,
+                                "remote-on",
+                                "开启",
+                                cfg.enabled,
+                                |s, _, _| s.set_remote_enabled(true),
+                            ))
+                            .child(Self::button(
+                                cx,
+                                "remote-off",
+                                "关闭",
+                                !cfg.enabled,
+                                |s, _, _| s.set_remote_enabled(false),
+                            )),
+                    ),
+            )
+            .when_some(self.remote_service.last_error.clone(), |c, err| {
+                c.child(
+                    row()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(0x805b32))
+                        .bg(rgb(0x382e21))
+                        .p_3()
+                        .text_color(rgb(0xffcf89))
+                        .child(err),
+                )
+            })
+            .child(div().h(px(1.)).w_full().bg(rgb(LINE)))
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        col()
+                            .gap_0p5()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("监听端口"))
+                            .child(muted("有效范围 1024 ~ 65535，修改后立即重新监听")),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(div().w(px(140.)).child(Input::new(&self.remote_port_input)))
+                            .child(Self::button(
+                                cx,
+                                "remote-apply-port",
+                                "应用端口",
+                                false,
+                                |s, _, cx| {
+                                    let raw = s.remote_port_input.read(cx).value().to_string();
+                                    s.apply_remote_port(&raw);
+                                },
+                            )),
+                    ),
+            )
+            .when_some(self.remote_port_error.clone(), |c, err| {
+                c.child(div().text_size(px(12.)).text_color(rgb(0xff9b9b)).child(err))
+            })
+            .child(div().h(px(1.)).w_full().bg(rgb(LINE)))
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        col()
+                            .gap_0p5()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("访问范围"))
+                            .child(muted(
+                                "默认仅本机回环可访问；开启局域网后，同网络下的手机或电脑可通过局域网 IP 打开 Web 监控。",
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap_1p5()
+                            .child(Self::button(
+                                cx,
+                                "remote-scope-local",
+                                "仅本机",
+                                !cfg.allow_lan,
+                                |s, _, _| s.set_remote_allow_lan(false),
+                            ))
+                            .child(Self::button(
+                                cx,
+                                "remote-scope-lan",
+                                "局域网",
+                                cfg.allow_lan,
+                                |s, _, _| s.set_remote_allow_lan(true),
+                            ))
+                            .when(cfg.allow_lan, |r| {
+                                r.child(Self::button(
+                                    cx,
+                                    "remote-firewall-allow",
+                                    "放行防火墙",
+                                    false,
+                                    |s, _, _| match remote::request_firewall_allow(
+                                        s.remote_config.port,
+                                    ) {
+                                        Ok(()) => {
+                                            s.message = format!(
+                                                "已请求管理员放行 TCP {} 端口，请在系统弹窗中确认",
+                                                s.remote_config.port
+                                            );
+                                        }
+                                        Err(err) => s.message = err,
+                                    },
+                                ))
+                            }),
+                    ),
+            )
+            .child(div().h(px(1.)).w_full().bg(rgb(LINE)))
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        col()
+                            .gap_0p5()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("写入与发送权限"))
+                            .child(muted(
+                                "默认仅允许只读查询与日志分析；开启后才允许 MCP 与 Web 页面向串口发送数据或调用插件写入工具。",
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap_1p5()
+                            .child(Self::button(
+                                cx,
+                                "remote-ro",
+                                "仅只读",
+                                !cfg.allow_write,
+                                |s, _, _| s.set_remote_allow_write(false),
+                            ))
+                            .child(Self::button(
+                                cx,
+                                "remote-rw",
+                                "允许写入与发送",
+                                cfg.allow_write,
+                                |s, _, _| s.set_remote_allow_write(true),
+                            )),
+                    ),
+            )
+            .child(div().h(px(1.)).w_full().bg(rgb(LINE)))
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        col()
+                            .gap_0p5()
+                            .child(div().font_weight(FontWeight::MEDIUM).child("Web 访问密码"))
+                            .child(muted(if cfg.web_password.is_empty() {
+                                "当前为免密访问（仅影响 Web 页面，MCP 仍需下方 Token）。"
+                            } else {
+                                "已设置独立访问密码（仅用于 Web 页面登录，MCP 仍需下方 Token）。"
+                            })),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .child(Input::new(&self.remote_web_password_input)),
+                            )
+                            .child(Self::button(
+                                cx,
+                                "remote-save-web-pwd",
+                                "保存密码",
+                                false,
+                                |s, _, cx| {
+                                    let raw = s
+                                        .remote_web_password_input
+                                        .read(cx)
+                                        .value()
+                                        .to_string();
+                                    s.apply_remote_web_password(&raw);
+                                },
+                            ))
+                            .child(Self::button(
+                                cx,
+                                "remote-clear-web-pwd",
+                                "清空免密",
+                                cfg.web_password.is_empty(),
+                                |s, w, cx| {
+                                    s.remote_web_password_input
+                                        .update(cx, |inp, cx| inp.set_value("", w, cx));
+                                    s.apply_remote_web_password("");
+                                },
+                            )),
+                    ),
+            )
+            .child(div().h(px(1.)).w_full().bg(rgb(LINE)))
+            .child(
+                col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                col()
+                                    .gap_0p5()
+                                    .child(div().font_weight(FontWeight::MEDIUM).child("MCP 访问 Token"))
+                                    .child(muted(
+                                        "所有 MCP 请求须携带 Authorization: Bearer <Token>。",
+                                    )),
+                            )
+                            .child(
+                                row()
+                                    .gap_1p5()
+                                    .child(Self::button(
+                                        cx,
+                                        "remote-copy-token",
+                                        "复制 Token",
+                                        false,
+                                        move |s, _, cx| {
+                                            if token_copy.is_empty() {
+                                                s.message = "尚未生成 Token".into();
+                                            } else {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    token_copy.clone(),
+                                                ));
+                                                s.message = "已复制远程访问 Token".into();
+                                            }
+                                        },
+                                    ))
+                                    .child(Self::button(
+                                        cx,
+                                        "remote-regen-token",
+                                        "重新生成",
+                                        false,
+                                        |s, _, _| {
+                                            s.regenerate_remote_token();
+                                            s.message = "已生成新的远程访问 Token".into();
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .font_family("Consolas")
+                            .text_size(px(12.))
+                            .child(if token.is_empty() {
+                                "（开启服务时自动生成）".to_string()
+                            } else {
+                                token
+                            }),
+                    ),
+            )
+            .child(div().h(px(1.)).w_full().bg(rgb(LINE)))
+            .child(
+                col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(div().font_weight(FontWeight::MEDIUM).child("服务状态与访问地址"))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(if running { GREEN } else { DIM }))
+                                            .child(if running {
+                                                format!("运行中 · {}:{}", cfg.bind_host(), port)
+                                            } else {
+                                                "已停止".to_string()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap_1p5()
+                                    .child(Self::button(
+                                        cx,
+                                        "remote-copy-mcp",
+                                        "复制 MCP 地址",
+                                        false,
+                                        move |s, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                mcp_copy.clone(),
+                                            ));
+                                            s.message = "已复制 MCP 地址".into();
+                                        },
+                                    ))
+                                    .child(Self::button(
+                                        cx,
+                                        "remote-copy-web",
+                                        "复制 Web 地址",
+                                        false,
+                                        move |s, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                web_copy.clone(),
+                                            ));
+                                            s.message = "已复制 Web 监控地址".into();
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(muted(format!("本机 MCP：{local_mcp}")))
+                    .child(muted(format!("本机 Web：{local_web}")))
+                    .when_some(lan_mcp, |c, url| c.child(muted(format!("局域网 MCP：{url}"))))
+                    .when_some(lan_web, |c, url| c.child(muted(format!("局域网 Web：{url}"))))
+                    .child(muted(format!(
+                        "已挂载工具：内置串口/历史/通知/书签工具 + {plugin_mcp_count} 个已启用插件声明的 MCP 工具。"
+                    ))),
             )
     }
 }

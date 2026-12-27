@@ -241,12 +241,12 @@ fn plugin_result(
     match result {
         Ok(Some(new)) => {
             if new.notes.is_empty() {
-                format!("{id}   v{current} → v{}   有新版可用", new.version)
+                format!("{id}   {current} → {}   有新版可用", new.version)
             } else {
-                format!("{id}   v{current} → v{}   {}", new.version, new.notes)
+                format!("{id}   {current} → {}   {}", new.version, new.notes)
             }
         }
-        Ok(None) => format!("{id}   v{current}   已是最新"),
+        Ok(None) => format!("{id}   {current}   已是最新"),
         Err(e) => format!("{id}   检查失败 · {e}"),
     }
 }
@@ -266,7 +266,7 @@ impl Desktop {
             return;
         };
         self.updates.plugin_downloading = Some(plugin_id.clone());
-        self.updates.message = format!("正在下载插件 {plugin_id} v{}…", release.version);
+        self.updates.message = format!("正在下载插件 {plugin_id} {}…", release.version);
         cx.notify();
         let task = cx.background_spawn(async move {
             stage_plugin_release(&release, token.as_deref())
@@ -557,7 +557,7 @@ impl Desktop {
                             .child(
                                 col()
                                     .gap_0p5()
-                                    .child(format!("{}  ·  v{}", rel.plugin_id, rel.version))
+                                    .child(format!("{}  ·  {}", rel.plugin_id, rel.version))
                                     .when(!rel.notes.is_empty(), |d| d.child(muted(rel.notes.clone()))),
                             )
                             .child(Self::button(

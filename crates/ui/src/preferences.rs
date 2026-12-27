@@ -41,6 +41,8 @@ pub(super) struct Preferences {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(super) plugin_settings:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    pub(super) remote: remote::RemoteConfig,
 }
 
 fn default_tx_height() -> f32 {
@@ -72,6 +74,7 @@ impl Default for Preferences {
             icon_only_menu: false,
             custom_bauds: Vec::new(),
             plugin_settings: std::collections::BTreeMap::new(),
+            remote: remote::RemoteConfig::default(),
         }
     }
 }
@@ -136,6 +139,7 @@ fn read(path: &Path) -> io::Result<Preferences> {
             !map.is_empty()
         }
     });
+    prefs.remote.sanitize();
     Ok(prefs)
 }
 
@@ -243,6 +247,7 @@ impl Desktop {
             icon_only_menu: self.icon_only_menu,
             custom_bauds: self.custom_bauds.clone(),
             plugin_settings: self.plugin_settings.clone(),
+            remote: self.remote_config.clone(),
         };
         if prefs != self.preferences.saved {
             if let Err(error) = write(path, &prefs) {
@@ -308,6 +313,7 @@ mod tests {
             icon_only_menu: true,
             custom_bauds: vec![250_000],
             plugin_settings: std::collections::BTreeMap::new(),
+            remote: remote::RemoteConfig::default(),
         };
         write(&path, &prefs).unwrap();
         assert_eq!(read(&path).unwrap(), prefs);

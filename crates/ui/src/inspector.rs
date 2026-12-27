@@ -179,6 +179,58 @@ impl Inspector {
         self.notices.unread_count()
             + usize::from(self.outage.as_ref().is_some_and(|outage| outage.unread))
     }
+
+    pub(super) fn notice_summaries(&self) -> Vec<remote::NoticeSummary> {
+        let mut out = Vec::new();
+        if let Some(outage) = &self.outage {
+            out.push(remote::NoticeSummary {
+                id: outage.id,
+                source: "串口".into(),
+                text: format!("{} 断开重连中：{}", outage.port, outage.last_error),
+                unread: outage.unread,
+            });
+        }
+        for n in &self.notices.entries {
+            out.push(remote::NoticeSummary {
+                id: n.id,
+                source: n.source.into(),
+                text: n.text.clone(),
+                unread: n.unread,
+            });
+        }
+        out
+    }
+
+    pub(super) fn bookmark_summaries(&self) -> Vec<remote::BookmarkSummary> {
+        let mut out = Vec::new();
+        for pm in &self.plugin_marks {
+            out.push(remote::BookmarkSummary {
+                id: pm.id,
+                source: pm.plugin_label.clone(),
+                title: pm.title.clone(),
+                preview: pm.preview.clone(),
+            });
+        }
+        for m in self.marks.iter() {
+            let preview = String::from_utf8_lossy(&m.bytes)
+                .chars()
+                .take(120)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>();
+            let title = if m.note.trim().is_empty() {
+                format!("{} · {:?} · {:.3}s", m.port, m.dir, m.elapsed.as_secs_f64())
+            } else {
+                m.note.clone()
+            };
+            out.push(remote::BookmarkSummary {
+                id: m.id,
+                source: "串口".into(),
+                title,
+                preview,
+            });
+        }
+        out
+    }
 }
 impl Desktop {
     /// Reveal the right-side extension tool when detection activates an extension.

@@ -908,3 +908,52 @@ RustCOM 右侧工具栏（通知、搜索、扩展、运行、高亮、书签）
   - `https://<gitea-host>/<owner>/<repo>` → 自动请求 `https://<gitea-host>/api/v1/repos/<owner>/<repo>/releases/latest`
 - **发布规范**：在对应仓库发布正式 Release（非草稿/预发布），Tag 使用 SemVer（如 `v0.2.0` 或 `0.2.0`），并在 Release 附件中上传打包好的 `.rcom-plugin` 文件（推荐命名 `<plugin_id>-<version>.rcom-plugin`）。
 - **安全保障**：`update_token` 仅向同域 HTTPS 发送 `Authorization: token ...`（跨站重定向自动拦截不转发），且下载后的 `.rcom-plugin` 仍须经宿主统一的 Ed25519 签名与权限变更确认后才会安装。
+
+## 19. 插件声明式 MCP 能力（`manifest.mcp`）与远程服务
+
+RustCOM 在「全局设置 → 远程服务」内置了统一的轻量 HTTP 服务（默认关闭、默认仅监听 `127.0.0.1`、强 Bearer Token 鉴权、默认只读），同时对外提供：
+
+1. **标准 MCP Streamable HTTP（`POST /mcp`，JSON-RPC 2.0）**：内置串口状态、端口列表、日志读取、历史文件查询、通知与书签读取，以及在显式开启「允许写入与发送」后的 `serial_send`。
+2. **移动端 / 桌面端 Web 实时监控（`GET /`）**：使用相同 Token 登录，支持 RX/TX 实时流、文本/HEX 切换、关键字筛选、跟随/清屏及受控发送栏。
+
+插件**无需自己启动 HTTP 或 MCP 服务器**，也无需为不需要 MCP 的插件（如烧录、语音播报）做任何改动；仅当插件希望将部分查询或控制能力暴露给外部 AI 客户端时，在 `plugin.json` 中声明 `mcp` 数组即可：
+
+```json
+{
+  "mcp": [
+    {
+      "name": "list_topics",
+      "description": "获取当前已收集的 MQTT 主题列表",
+      "command": "mcp_list_topics",
+      "read_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "prefix": { "type": "string", "description": "按主题前缀筛选" }
+        }
+      }
+    },
+    {
+      "name": "publish",
+      "description": "向指定主题发布一条消息",
+      "command": "mcp_publish",
+      "read_only": false,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "topic": { "type": "string" },
+          "payload": { "type": "string" }
+        },
+        "required": ["topic", "payload"]
+      }
+    }
+  ]
+}
+```
+
+- **字段约束**：
+  - `name`：小写标识符（`1..=64` 字符），宿主对外自动加插件短前缀（如 `mqtt_list_topics`）避免多插件重名。
+  - `command`：必须引用本插件 `commands` 中已声明的命令 ID；外部 AI 调用 `tools/call` 时，宿主会将 `arguments` 序列化为 JSON 字符串作为该命令的 `input`，沿用现有进程沙箱、超时与串口授权机制。
+  - `read_only`：缺省为 `true`（只读分析）；设为 `false` 的写入/发送工具仅在用户在「全局设置 → 远程服务」中开启「允许写入与发送」时才会出现在 `tools/list` 并允许执行。
+  - `input_schema`：可选 JSON Schema 对象（不超过 8192 字节），缺省为空对象 schema。
+  - 单个插件最多声明 16 个 MCP 工具；未启用插件的 MCP 工具不会暴露。

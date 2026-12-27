@@ -58,7 +58,7 @@ impl Desktop {
                     .font_weight(FontWeight::BOLD)
                     .child(plugin.name.clone()),
             )
-            .child(muted(format!("v{}", plugin.version)))
+            .child(muted(plugin.version.clone()))
             .child(
                 div()
                     .text_size(px(12.))

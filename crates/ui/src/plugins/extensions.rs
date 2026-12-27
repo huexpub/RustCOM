@@ -1759,7 +1759,7 @@ impl Desktop {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{} · v{}", plugin.name, plugin.version)),
+                    .child(format!("{} · {}", plugin.name, plugin.version)),
             );
         if let Some(note) = self.extension_detection_note(plugin) {
             card = card.child(note);
@@ -2570,7 +2570,7 @@ impl Desktop {
         let mut text = col()
             .gap_0p5()
             .px_2()
-            .child(muted(format!("{} · v{}", plugin.name, plugin.version)).text_size(px(11.)));
+            .child(muted(format!("{} · {}", plugin.name, plugin.version)).text_size(px(11.)));
         if !description.is_empty() {
             text = text.child(
                 div()
@@ -3303,7 +3303,7 @@ impl Desktop {
                 .pt_1()
                 .flex_wrap()
                 .child(
-                    muted(format!("{} · v{}", plugin.id, plugin.version))
+                    muted(format!("{} · {}", plugin.id, plugin.version))
                         .max_w_full()
                         .truncate(),
                 )
@@ -4084,6 +4084,7 @@ fn extension_tab_label_prefers_tab_then_loaded_page_title() {
         inspector: vec![],
         settings: vec![],
         settings_title: None,
+        mcp: vec![],
         tab: None,
         groups: vec![],
         serial_extensions: None,

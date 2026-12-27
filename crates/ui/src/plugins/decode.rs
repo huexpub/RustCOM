@@ -660,6 +660,7 @@ mod tests {
             inspector: vec![],
             settings: vec![],
             settings_title: None,
+            mcp: vec![],
             tab: None,
             groups: vec![],
             serial_extensions: Some(SerialExtensions {

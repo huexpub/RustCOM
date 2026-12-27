@@ -52,6 +52,7 @@ impl Desktop {
         let initial_filter = initial.port_filter;
         cx.on_release(|this, _| this.flush_preferences()).detach();
         cx.on_app_quit(|this, _| {
+            this.remote_service.stop();
             this.stop_recording();
             this.flush_preferences();
             async {}
@@ -69,6 +70,27 @@ impl Desktop {
         let settings_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索设置项")
         });
+        let mut remote_config = initial.remote;
+        remote_config.sanitize();
+        if remote_config.enabled {
+            remote_config.ensure_token();
+        }
+        let remote_port_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("监听端口（1024 ~ 65535）")
+        });
+        remote_port_input.update(cx, |inp, cx| {
+            inp.set_value(remote_config.port.to_string(), window, cx)
+        });
+        let remote_web_password_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("留空表示免密访问")
+        });
+        remote_web_password_input.update(cx, |inp, cx| {
+            inp.set_value(remote_config.web_password.clone(), window, cx)
+        });
+        let mut remote_service = remote::RemoteService::new(remote_config.clone());
+        if remote_config.enabled {
+            remote_service.apply_config(&remote_config);
+        }
         filter_include.update(cx, |input, cx| {
             input.set_value(initial_filter.include.clone(), window, cx)
         });
@@ -131,6 +153,34 @@ impl Desktop {
                     this.custom_baud_error = None;
                 }
                 _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &remote_port_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let raw = this.remote_port_input.read(cx).value().to_string();
+                    this.apply_remote_port(&raw);
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    this.remote_port_error = None;
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &remote_web_password_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let raw = this.remote_web_password_input.read(cx).value().to_string();
+                    this.apply_remote_web_password(&raw);
+                    cx.notify();
+                }
             },
         )
         .detach();
@@ -211,6 +261,12 @@ impl Desktop {
             custom_baud_error: None,
             plugin_settings: initial.plugin_settings,
             settings_search,
+            remote_config,
+            remote_service,
+            remote_port_input,
+            remote_port_error: None,
+            remote_web_password_input,
+            remote_last_sync: Instant::now() - Duration::from_secs(1),
             dtr: false,
             rts: false,
             hex_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
@@ -223,6 +279,7 @@ impl Desktop {
             hex_rows: Default::default(),
         };
         cx.on_release(|s, _| {
+            s.remote_service.stop();
             s.stop_recording();
             s.logfs.stop_all();
         })
@@ -523,6 +580,7 @@ impl Desktop {
         }
         self.tick_feedback(cx);
         self.sync_device_state(cx);
+        self.tick_remote(cx);
         if self.terminal_port.is_none() {
             if self.stats != uart::SessionStats::default() {
                 self.stats = Default::default();
@@ -874,6 +932,253 @@ impl Desktop {
             self.pending = session.pending();
         }
         Ok(())
+    }
+
+    pub(super) fn set_remote_enabled(&mut self, enabled: bool) {
+        self.remote_config.enabled = enabled;
+        if enabled {
+            self.remote_config.ensure_token();
+        }
+        self.remote_service.apply_config(&self.remote_config);
+        self.remote_last_sync = Instant::now() - Duration::from_secs(1);
+        self.flush_preferences();
+    }
+
+    pub(super) fn set_remote_allow_lan(&mut self, allow_lan: bool) {
+        self.remote_config.allow_lan = allow_lan;
+        self.remote_service.apply_config(&self.remote_config);
+        self.flush_preferences();
+    }
+
+    pub(super) fn set_remote_allow_write(&mut self, allow_write: bool) {
+        self.remote_config.allow_write = allow_write;
+        self.remote_service.apply_config(&self.remote_config);
+        self.flush_preferences();
+    }
+
+    pub(super) fn apply_remote_port(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        let Ok(port) = trimmed.parse::<u16>() else {
+            self.remote_port_error = Some("请输入 1024 ~ 65535 之间的有效端口号".into());
+            return;
+        };
+        if port < 1024 {
+            self.remote_port_error = Some("端口号不得小于 1024".into());
+            return;
+        }
+        self.remote_port_error = None;
+        self.remote_config.port = port;
+        self.remote_service.apply_config(&self.remote_config);
+        self.flush_preferences();
+    }
+
+    pub(super) fn regenerate_remote_token(&mut self) {
+        self.remote_config.token = remote::generate_token();
+        self.remote_service.apply_config(&self.remote_config);
+        self.flush_preferences();
+    }
+
+    pub(super) fn apply_remote_web_password(&mut self, raw: &str) {
+        let mut clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+        if clean.len() > 64 {
+            clean.truncate(64);
+        }
+        self.remote_config.web_password = clean;
+        self.remote_service.apply_config(&self.remote_config);
+        self.message = if self.remote_config.web_password.is_empty() {
+            "Web 监控已设为免密访问".into()
+        } else {
+            "已保存 Web 访问密码".into()
+        };
+        self.flush_preferences();
+    }
+
+    fn tick_remote(&mut self, cx: &mut Context<Self>) {
+        let mut notify = false;
+        while let Some(cmd) = self.remote_service.try_recv_command() {
+            match cmd {
+                remote::RemoteCommand::SendSerial {
+                    payload,
+                    hex,
+                    ending,
+                    reply,
+                } => {
+                    if !self.remote_config.allow_write {
+                        let _ = reply.send(Err("当前为只读模式，禁止发送串口数据".into()));
+                        continue;
+                    }
+                    if self.archive.replaying() {
+                        let _ = reply.send(Err("当前处于历史回放模式，无法发送数据".into()));
+                        continue;
+                    }
+                    let ending_str = END.get(ending).map(|e| e.1).unwrap_or("");
+                    let outcome = uart::encode(&payload, hex, ending_str).and_then(|data| {
+                        let len = data.len();
+                        self.transmit_bytes(data).map(|()| len)
+                    });
+                    if outcome.is_ok() {
+                        notify = true;
+                    }
+                    let _ = reply.send(outcome);
+                }
+                remote::RemoteCommand::InvokePlugin {
+                    plugin_id,
+                    command,
+                    input,
+                    reply,
+                } => {
+                    if let Some(host) = self.plugins.host.as_mut() {
+                        host.invoke_mcp_async(&plugin_id, &command, &input, reply);
+                    } else {
+                        let _ = reply.send(Err("插件宿主未就绪".into()));
+                    }
+                }
+            }
+        }
+        if notify {
+            cx.notify();
+        }
+        if !self.remote_service.is_running() {
+            return;
+        }
+        if self.remote_last_sync.elapsed() < Duration::from_millis(200) {
+            return;
+        }
+        self.remote_last_sync = Instant::now();
+        let frame = format!(
+            "{}{}{}",
+            match self.config.bits {
+                DataBits::Five => '5',
+                DataBits::Six => '6',
+                DataBits::Seven => '7',
+                DataBits::Eight => '8',
+            },
+            match self.config.parity {
+                Parity::None => 'N',
+                Parity::Odd => 'O',
+                Parity::Even => 'E',
+            },
+            match self.config.stop {
+                StopBits::One => '1',
+                StopBits::Two => '2',
+            },
+        );
+        let ports: Vec<remote::PortSummary> = self
+            .filtered_ports()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| remote::PortSummary {
+                name: p.name.clone(),
+                detail: p.detail(),
+                type_label: p.type_label().to_string(),
+                manufacturer: p.manufacturer,
+            })
+            .collect();
+        let blocks = self.blocks.blocks();
+        let start = blocks.len().saturating_sub(600);
+        let logs: Vec<remote::LogRecord> = blocks
+            .range(start..)
+            .map(|b| {
+                let mut lines = Vec::new();
+                for (i, raw_line) in b
+                    .text
+                    .split('\n')
+                    .take(uart::MAX_VISIBLE_LINES)
+                    .enumerate()
+                {
+                    if let Some(painted) = self.colors.line(b, i) {
+                        let line_text = painted.text.clone();
+                        let mut spans = Vec::new();
+                        for sp in painted.display_spans(None).iter() {
+                            let st = sp.style;
+                            let fg = st.fg.or(st.bg).map(|_| {
+                                let c = appearance::foreground(st.fg, st.bg);
+                                (((c.r * 255.0).round() as u32) << 16)
+                                    | (((c.g * 255.0).round() as u32) << 8)
+                                    | ((c.b * 255.0).round() as u32)
+                            });
+                            if fg.is_none() && st.bg.is_none() && !st.bold {
+                                continue;
+                            }
+                            let s_byte = sp.range.start.min(line_text.len());
+                            let e_byte = sp.range.end.min(line_text.len());
+                            if s_byte < e_byte
+                                && line_text.is_char_boundary(s_byte)
+                                && line_text.is_char_boundary(e_byte)
+                            {
+                                let s = line_text[..s_byte].encode_utf16().count();
+                                let e = s + line_text[s_byte..e_byte].encode_utf16().count();
+                                spans.push(remote::LogSpan {
+                                    s,
+                                    e,
+                                    fg,
+                                    bg: st.bg,
+                                    b: st.bold,
+                                });
+                            }
+                        }
+                        lines.push(remote::LogLine {
+                            text: line_text,
+                            spans,
+                        });
+                    } else {
+                        lines.push(remote::LogLine {
+                            text: remote::strip_ansi(raw_line),
+                            spans: Vec::new(),
+                        });
+                    }
+                }
+                if b.line_count() > uart::MAX_VISIBLE_LINES {
+                    lines.push(remote::LogLine {
+                        text: format!(
+                            "… 其余 {} 行已折叠，展开查看完整 HEX",
+                            b.line_count() - uart::MAX_VISIBLE_LINES
+                        ),
+                        spans: Vec::new(),
+                    });
+                }
+                let joined = lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                remote::LogRecord {
+                    seq: b.seq,
+                    rev: b.last_seq(),
+                    dir: match b.dir {
+                        Direction::Rx => "rx",
+                        Direction::Tx => "tx",
+                    },
+                    time: self.log_time_text(b.elapsed, b.timestamp),
+                    elapsed_ms: b.elapsed.as_millis() as u64,
+                    bytes: b.bytes.len(),
+                    text: joined,
+                    lines,
+                    hex: hex(&b.bytes),
+                }
+            })
+            .collect();
+        let theme = match self.appearance {
+            appearance::Mode::Dark => "dark",
+            appearance::Mode::Light => "light",
+        };
+        let plugin_tools = remote::build_plugin_mcp_tools(&self.plugins.entries);
+        self.remote_service.update_snapshot(remote::RemoteSnapshot {
+            status: self.status_label().to_string(),
+            connected: self.status == Status::Connected && !self.closing,
+            port: self.config.port.clone(),
+            baud: self.config.baud,
+            frame,
+            rx: self.rx,
+            tx: self.tx,
+            theme,
+            ports,
+            logs,
+            notices: self.inspector.notice_summaries(),
+            bookmarks: self.inspector.bookmark_summaries(),
+            history_dir: self.recording.dir.clone(),
+            plugin_tools,
+        });
     }
 }
 

@@ -34,6 +34,7 @@ mod plugins;
 mod preferences;
 mod profiles;
 mod recording;
+mod remote;
 mod replace;
 mod rule_editor;
 mod search;
@@ -76,6 +77,7 @@ enum SettingsTab {
     Display,
     History,
     Plugin(String),
+    Remote,
     Appearance,
     Updates,
 }
@@ -178,6 +180,12 @@ struct Desktop {
     custom_baud_error: Option<String>,
     plugin_settings: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     settings_search: Entity<InputState>,
+    remote_config: remote::RemoteConfig,
+    remote_service: remote::RemoteService,
+    remote_port_input: Entity<InputState>,
+    remote_port_error: Option<String>,
+    remote_web_password_input: Entity<InputState>,
+    remote_last_sync: std::time::Instant,
     dtr: bool,
     rts: bool,
     hex_scroll: ListState,
