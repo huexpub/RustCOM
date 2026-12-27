@@ -160,6 +160,8 @@ struct Desktop {
     block_scroll: ListState,
     idle_ms: u64,
     time_mode: log_time::TimeMode,
+    keep_log_on_connect: bool,
+    seq_offset: u64,
     cursor: u64,
     skipped: u64,
     rx: u64,

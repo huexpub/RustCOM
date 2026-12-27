@@ -31,6 +31,8 @@ pub(super) struct Preferences {
     pub(super) rx_font_size: f32,
     pub(super) auto_updates: bool,
     pub(super) record_default: bool,
+    #[serde(default = "default_true")]
+    pub(super) keep_log_on_connect: bool,
     pub(super) appearance: appearance::Mode,
     #[serde(default)]
     pub(super) plugin_nav_order: Vec<String>,
@@ -53,6 +55,10 @@ fn default_rx_font_size() -> f32 {
     RX_FONT_DEFAULT
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -69,6 +75,7 @@ impl Default for Preferences {
             rx_font_size: RX_FONT_DEFAULT,
             auto_updates: true,
             record_default: false,
+            keep_log_on_connect: true,
             appearance: Default::default(),
             plugin_nav_order: Vec::new(),
             icon_only_menu: false,
@@ -242,6 +249,7 @@ impl Desktop {
             rx_font_size: self.rx_font_size,
             auto_updates: self.updates.automatic,
             record_default: self.record_default,
+            keep_log_on_connect: self.keep_log_on_connect,
             appearance: self.appearance,
             plugin_nav_order: self.plugin_nav_order.clone(),
             icon_only_menu: self.icon_only_menu,
@@ -308,6 +316,7 @@ mod tests {
             rx_font_size: 16.,
             auto_updates: false,
             record_default: true,
+            keep_log_on_connect: false,
             appearance: appearance::Mode::Light,
             plugin_nav_order: vec!["rustcom.mqtt".into(), "rustcom.espfs".into()],
             icon_only_menu: true,

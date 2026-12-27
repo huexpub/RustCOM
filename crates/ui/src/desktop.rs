@@ -241,6 +241,8 @@ impl Desktop {
             block_scroll: ListState::new(0, ListAlignment::Top, px(400.)),
             idle_ms: initial.idle_ms,
             time_mode: initial.time_mode,
+            keep_log_on_connect: initial.keep_log_on_connect,
+            seq_offset: 0,
             cursor: 0,
             skipped: 0,
             rx: 0,
@@ -509,6 +511,7 @@ impl Desktop {
     }
 
     pub(super) fn clear_log(&mut self) {
+        self.seq_offset = 0;
         self.events.clear();
         self.colors.reset();
         self.find.reset();
@@ -630,7 +633,7 @@ impl Desktop {
             self.owner = owner;
             cx.notify();
         }
-        let b = session.read(if self.paused { u64::MAX } else { self.cursor });
+        let mut b = session.read(if self.paused { u64::MAX } else { self.cursor });
         let control = if b.status == Status::Connected && !self.closing {
             Some(session.control())
         } else {
@@ -659,6 +662,11 @@ impl Desktop {
             self.cursor = b.next;
             self.skipped += b.skipped;
             if !b.events.is_empty() {
+                if self.seq_offset > 0 {
+                    for ev in &mut b.events {
+                        ev.seq = ev.seq.saturating_add(self.seq_offset);
+                    }
+                }
                 if b.skipped > 0 {
                     self.device.window_gap();
                 }
@@ -813,10 +821,17 @@ impl Desktop {
                 self.inspector.capture += 1;
                 self.inspector.port = config.port;
                 self.cursor = 0;
-                self.clear_log();
-                self.rx = 0;
-                self.tx = 0;
-                self.skipped = 0;
+                if self.keep_log_on_connect {
+                    self.seq_offset = self
+                        .events
+                        .back()
+                        .map_or(self.seq_offset, |e| e.seq.saturating_add(1));
+                } else {
+                    self.clear_log();
+                    self.rx = 0;
+                    self.tx = 0;
+                    self.skipped = 0;
+                }
                 self.paused = false;
                 self.follow = true;
                 self.dtr = false;

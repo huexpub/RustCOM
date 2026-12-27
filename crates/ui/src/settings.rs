@@ -530,7 +530,7 @@ impl Desktop {
             (
                 SettingsTab::Display,
                 "串口设置 · 接收显示",
-                "RX 文本断帧静默时间、时间戳显示模式",
+                "RX 文本断帧静默时间、时间戳显示模式、断开串口后保持或清空记录",
             ),
             (
                 SettingsTab::History,
@@ -997,6 +997,53 @@ impl Desktop {
                     ))
                     .child(muted(
                         "切换会立即重绘文本与 HEX 日志的时间、方向和展开列；不清屏、不改原始字节，CSV 仍导出原始 elapsed_us。设置会自动保存。",
+                    )),
+            )
+            .child(div().w_full().h(px(1.)).bg(rgb(LINE)))
+            .child(
+                col()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("断开串口"))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                row()
+                                    .h(px(30.))
+                                    .w(px(108.))
+                                    .flex_shrink_0()
+                                    .child(muted("重连时记录")),
+                            )
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(Self::button(
+                                        cx,
+                                        "keep-log-on-connect-yes",
+                                        "保持记录",
+                                        self.keep_log_on_connect,
+                                        |s, _, _| {
+                                            s.keep_log_on_connect = true;
+                                            s.flush_preferences();
+                                        },
+                                    ))
+                                    .child(Self::button(
+                                        cx,
+                                        "keep-log-on-connect-no",
+                                        "清空记录",
+                                        !self.keep_log_on_connect,
+                                        |s, _, _| {
+                                            s.keep_log_on_connect = false;
+                                            s.flush_preferences();
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(muted(
+                        "选择「保持记录」后，断开或重新连接串口不会清空当前窗口内已有的收发记录，新数据会继续追加在下方；选择「清空记录」则在每次重新连接时自动清屏。",
                     )),
             )
     }
