@@ -60,8 +60,26 @@ const TX_MAX_VIEWPORT_FRACTION: f32 = 0.62;
 const RX_FONT_DEFAULT: f32 = 13.;
 const RX_FONT_MIN: f32 = 10.;
 const RX_FONT_MAX: f32 = 24.;
+const DEFAULT_MONO_FONT: &str = "Consolas";
+const MONO_FONT_CANDIDATES: &[&str] = &[
+    "Consolas",
+    "Cascadia Mono",
+    "Cascadia Code",
+    "JetBrains Mono",
+    "Fira Code",
+    "Source Code Pro",
+    "Sarasa Mono SC",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+    "Ubuntu Mono",
+    "Hack",
+    "Iosevka",
+    "Inconsolata",
+    "Courier New",
+    "Lucida Console",
+];
 const EXCLUDE_BLUETOOTH: &str = "蓝牙|Bluetooth|BTHENUM";
-actions!(rustcom, [ToggleNav, ToggleRightRail]);
+actions!(rustcom, [ToggleNav, ToggleRightRail, ZoomIn, ZoomOut, ZoomReset]);
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Page {
     Terminal,
@@ -174,6 +192,10 @@ struct Desktop {
     tx_height: Pixels,
     tx_resize_origin: Option<(Pixels, Pixels)>,
     rx_font_size: f32,
+    mono_font: String,
+    available_mono_fonts: Vec<String>,
+    zoom_bubble: Option<(u64, f32)>,
+    zoom_bubble_seq: u64,
     plugin_nav_order: Vec<String>,
     icon_only_menu: bool,
     custom_bauds: Vec<u32>,
@@ -210,6 +232,11 @@ pub fn run() {
             cx.bind_keys([
                 KeyBinding::new("ctrl-b", ToggleNav, None),
                 KeyBinding::new("ctrl-shift-b", ToggleRightRail, None),
+                KeyBinding::new("ctrl-=", ZoomIn, None),
+                KeyBinding::new("ctrl-+", ZoomIn, None),
+                KeyBinding::new("ctrl-shift-=", ZoomIn, None),
+                KeyBinding::new("ctrl--", ZoomOut, None),
+                KeyBinding::new("ctrl-0", ZoomReset, None),
             ]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -245,6 +272,27 @@ pub fn run() {
                     cx.on_action(move |_: &ToggleRightRail, cx| {
                         let _ = weak_right.update(cx, |s, cx| {
                             s.toggle_right_rail();
+                            cx.notify();
+                        });
+                    });
+                    let weak_zoom_in = view.downgrade();
+                    cx.on_action(move |_: &ZoomIn, cx| {
+                        let _ = weak_zoom_in.update(cx, |s, cx| {
+                            s.zoom_rx_font(s.rx_font_size + 1., cx);
+                            cx.notify();
+                        });
+                    });
+                    let weak_zoom_out = view.downgrade();
+                    cx.on_action(move |_: &ZoomOut, cx| {
+                        let _ = weak_zoom_out.update(cx, |s, cx| {
+                            s.zoom_rx_font(s.rx_font_size - 1., cx);
+                            cx.notify();
+                        });
+                    });
+                    let weak_zoom_reset = view.downgrade();
+                    cx.on_action(move |_: &ZoomReset, cx| {
+                        let _ = weak_zoom_reset.update(cx, |s, cx| {
+                            s.zoom_rx_font(RX_FONT_DEFAULT, cx);
                             cx.notify();
                         });
                     });

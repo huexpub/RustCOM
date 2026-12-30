@@ -94,6 +94,75 @@ impl Desktop {
                         },
                     ));
                 }
+                let font_stepper = row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded_md()
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                row()
+                                    .id("appearance-font-dec")
+                                    .size(px(28.))
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(rgb(0x222832)))
+                                    .child(icon("minus").size(px(13.)).text_color(rgb(
+                                        if self.rx_font_size > RX_FONT_MIN {
+                                            TEXT
+                                        } else {
+                                            0x667382
+                                        },
+                                    )))
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.set_rx_font_size(s.rx_font_size - 1.);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(60.))
+                                    .text_center()
+                                    .font_family("Consolas")
+                                    .text_size(px(13.))
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("{:.0} px", self.rx_font_size)),
+                            )
+                            .child(
+                                row()
+                                    .id("appearance-font-inc")
+                                    .size(px(28.))
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|h| h.bg(rgb(0x222832)))
+                                    .child(icon("plus").size(px(13.)).text_color(rgb(
+                                        if self.rx_font_size < RX_FONT_MAX {
+                                            TEXT
+                                        } else {
+                                            0x667382
+                                        },
+                                    )))
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.set_rx_font_size(s.rx_font_size + 1.);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(Self::button(
+                        cx,
+                        "appearance-font-reset",
+                        "恢复默认",
+                        (self.rx_font_size - RX_FONT_DEFAULT).abs() < f32::EPSILON,
+                        |s, _, _| s.set_rx_font_size(RX_FONT_DEFAULT),
+                    ));
                 col()
                     .gap_3()
                     .child("外观模式")
@@ -102,6 +171,61 @@ impl Desktop {
                     .child("菜单风格")
                     .child(menu_options)
                     .child(muted("选择「图标」后，左右两侧菜单栏将收窄为极简图标模式，鼠标悬停显示名称。"))
+                    .child(div().h(px(1.)).w_full().my_1().bg(rgb(LINE)))
+                    .child("字体")
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(DIM))
+                            .child("界面字体：Microsoft YaHei UI"),
+                    )
+                    .child({
+                        let mut mono_options = row().flex_wrap().gap_2();
+                        for (fi, font_name) in self.available_mono_fonts.iter().enumerate() {
+                            let active = self.mono_font.eq_ignore_ascii_case(font_name);
+                            let selected = font_name.clone();
+                            mono_options = mono_options.child(Self::button(
+                                cx,
+                                ("mono-font", fi),
+                                font_name.clone(),
+                                active,
+                                move |s, _, _| {
+                                    s.mono_font = selected.clone();
+                                    s.flush_preferences();
+                                },
+                            ));
+                        }
+                        col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgb(DIM))
+                                    .child("等宽字体（接收区与发送区）"),
+                            )
+                            .child(mono_options)
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(BG))
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .font_family(self.mono_font.clone())
+                                    .text_size(px(self.rx_font_size))
+                                    .text_color(rgb(TEXT))
+                                    .child("000012.345 RX  status=OK  0A 1B 2C 3D 4E 5F"),
+                            )
+                    })
+                    .child(muted("列表来自当前系统已安装的等宽字体，修改后即时生效并保存。"))
+                    .child(div().h(px(1.)).w_full().my_1().bg(rgb(LINE)))
+                    .child("字号")
+                    .child(font_stepper)
+                    .child(muted(format!(
+                        "调整接收区显示字号（{:.0} ~ {:.0} px，默认 {:.0} px），也支持 Ctrl + - / Ctrl + = 缩放与 Ctrl + 0 恢复默认。",
+                        RX_FONT_MIN, RX_FONT_MAX, RX_FONT_DEFAULT
+                    )))
             }
             }
         };
@@ -544,8 +668,8 @@ impl Desktop {
             ),
             (
                 SettingsTab::Appearance,
-                "外观 · 外观模式与菜单风格",
-                "切换暗黑/白色主题，以及左右菜单栏的显示风格",
+                "外观 · 外观模式、菜单风格、字体与字号",
+                "切换暗黑/白色主题、左右菜单栏显示风格，查看字体并调整接收区字号",
             ),
             (
                 SettingsTab::Updates,

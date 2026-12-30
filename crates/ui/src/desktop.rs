@@ -255,6 +255,48 @@ impl Desktop {
             tx_height: px(initial.tx_height),
             tx_resize_origin: None,
             rx_font_size: initial.rx_font_size,
+            mono_font: {
+                let all_fonts = cx.text_system().all_font_names();
+                let preferred = initial.mono_font.trim();
+                if !preferred.is_empty()
+                    && all_fonts
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(preferred))
+                {
+                    all_fonts
+                        .iter()
+                        .find(|n| n.eq_ignore_ascii_case(preferred))
+                        .cloned()
+                        .unwrap_or_else(|| DEFAULT_MONO_FONT.to_string())
+                } else {
+                    MONO_FONT_CANDIDATES
+                        .iter()
+                        .find_map(|cand| {
+                            all_fonts
+                                .iter()
+                                .find(|n| n.eq_ignore_ascii_case(cand))
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| DEFAULT_MONO_FONT.to_string())
+                }
+            },
+            available_mono_fonts: {
+                let all_fonts = cx.text_system().all_font_names();
+                let mut found: Vec<String> = Vec::new();
+                for cand in MONO_FONT_CANDIDATES {
+                    if let Some(name) = all_fonts.iter().find(|n| n.eq_ignore_ascii_case(cand))
+                        && !found.iter().any(|existing| existing.eq_ignore_ascii_case(name))
+                    {
+                        found.push(name.clone());
+                    }
+                }
+                if found.is_empty() {
+                    found.push(DEFAULT_MONO_FONT.to_string());
+                }
+                found
+            },
+            zoom_bubble: None,
+            zoom_bubble_seq: 0,
             plugin_nav_order: initial.plugin_nav_order,
             icon_only_menu: initial.icon_only_menu,
             custom_bauds: initial.custom_bauds,

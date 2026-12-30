@@ -714,5 +714,84 @@ impl Render for Desktop {
                         ),
                 )
             })
+            .when_some(self.zoom_bubble, |root, (_, size)| {
+                let is_default = (size - RX_FONT_DEFAULT).abs() < f32::EPSILON;
+                let label = if is_default {
+                    format!("{:.0} px（默认）", size)
+                } else {
+                    format!("{:.0} px", size)
+                };
+                let (bg, shadows) = match self.appearance {
+                    appearance::Mode::Dark => (
+                        rgba(0x1f2430eb),
+                        vec![
+                            BoxShadow {
+                                color: rgba(0x0000005c).into(),
+                                offset: point(px(0.), px(6.)),
+                                blur_radius: px(20.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            },
+                            BoxShadow {
+                                color: rgba(0x00000033).into(),
+                                offset: point(px(0.), px(1.)),
+                                blur_radius: px(4.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            },
+                        ],
+                    ),
+                    appearance::Mode::Light => (
+                        rgba(0xffffffeb),
+                        vec![
+                            BoxShadow {
+                                color: rgba(0x0f172a24).into(),
+                                offset: point(px(0.), px(6.)),
+                                blur_radius: px(20.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            },
+                            BoxShadow {
+                                color: rgba(0x0f172a14).into(),
+                                offset: point(px(0.), px(1.)),
+                                blur_radius: px(4.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            },
+                        ],
+                    ),
+                };
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            row()
+                                .px_5()
+                                .py_2p5()
+                                .gap_2()
+                                .rounded_xl()
+                                .bg(bg)
+                                .shadow(shadows)
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(DIM))
+                                        .child("字号"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family("Consolas")
+                                        .text_color(rgb(TEXT))
+                                        .child(label),
+                                ),
+                        ),
+                )
+            })
     }
 }

@@ -123,7 +123,7 @@ impl Desktop {
         px(self.time_mode.column_width(latest).as_f32() * (self.rx_font_size / RX_FONT_DEFAULT))
     }
 
-    fn set_rx_font_size(&mut self, size: f32) {
+    pub(super) fn set_rx_font_size(&mut self, size: f32) {
         let clamped = size.round().clamp(RX_FONT_MIN, RX_FONT_MAX);
         if (self.rx_font_size - clamped).abs() < f32::EPSILON {
             return;
@@ -133,6 +133,26 @@ impl Desktop {
         self.block_scroll.reset(len);
         self.hex_scroll.reset(len);
         let _ = self.save_preferences();
+    }
+
+    pub(super) fn zoom_rx_font(&mut self, size: f32, cx: &mut Context<Self>) {
+        let clamped = size.round().clamp(RX_FONT_MIN, RX_FONT_MAX);
+        self.set_rx_font_size(clamped);
+        self.zoom_bubble_seq = self.zoom_bubble_seq.wrapping_add(1);
+        let seq = self.zoom_bubble_seq;
+        self.zoom_bubble = Some((seq, clamped));
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = weak.update(cx, |s, cx| {
+                if s.zoom_bubble.is_some_and(|(id, _)| id == seq) {
+                    s.zoom_bubble = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
     pub(super) fn log_time_text(
         &self,
@@ -186,7 +206,7 @@ impl Desktop {
             ))
             .w_full()
             .px_3()
-            .font_family("Consolas")
+            .font_family(self.mono_font.clone())
             .text_size(px(font_size));
         let add_line = |line: usize, text: String, raw: &[u8], offset: usize| {
             let painted = block.and_then(|b| self.colors.line(b, line));
@@ -589,57 +609,6 @@ impl Desktop {
                             })),
                     )
             });
-        let font_stepper = row()
-            .items_center()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded_md()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .child(
-                row()
-                    .id("rx-font-dec")
-                    .size(px(22.))
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|h| h.bg(rgb(0x222832)))
-                    .child(icon("minus").size(px(12.)).text_color(rgb(
-                        if self.rx_font_size > RX_FONT_MIN {
-                            TEXT
-                        } else {
-                            0x667382
-                        },
-                    )))
-                    .tooltip(|w, cx| Tooltip::new("缩小接收区字体").build(w, cx))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.set_rx_font_size(s.rx_font_size - 1.);
-                        cx.notify();
-                    })),
-            )
-            .child(div().w(px(1.)).h(px(12.)).bg(rgb(LINE)))
-            .child(
-                row()
-                    .id("rx-font-inc")
-                    .size(px(22.))
-                    .justify_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(|h| h.bg(rgb(0x222832)))
-                    .child(icon("plus").size(px(12.)).text_color(rgb(
-                        if self.rx_font_size < RX_FONT_MAX {
-                            TEXT
-                        } else {
-                            0x667382
-                        },
-                    )))
-                    .tooltip(|w, cx| Tooltip::new("放大接收区字体").build(w, cx))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.set_rx_font_size(s.rx_font_size + 1.);
-                        cx.notify();
-                    })),
-            );
         let controls = row()
             .flex_wrap()
             .items_center()
@@ -713,8 +682,6 @@ impl Desktop {
                 ))
                 .child(toolbar_separator())
             })
-            .child(font_stepper)
-            .child(toolbar_separator())
             .child(Self::receive_tool_button(
                 cx,
                 "export",
@@ -1004,7 +971,7 @@ impl Desktop {
                     .appearance(false)
                     .bordered(false)
                     .size_full()
-                    .font_family("Consolas")
+                    .font_family(self.mono_font.clone())
                     .text_size(px(13.)),
             );
         let composer = col()
@@ -1027,7 +994,7 @@ impl Desktop {
                             .w(px(12.))
                             .flex_shrink_0()
                             .pt(px(3.))
-                            .font_family("Consolas")
+                            .font_family(self.mono_font.clone())
                             .text_size(px(17.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(if connected { GREEN } else { DIM }))

@@ -29,6 +29,8 @@ pub(super) struct Preferences {
     pub(super) tx_height: f32,
     #[serde(default = "default_rx_font_size")]
     pub(super) rx_font_size: f32,
+    #[serde(default = "default_mono_font")]
+    pub(super) mono_font: String,
     pub(super) auto_updates: bool,
     pub(super) record_default: bool,
     #[serde(default = "default_true")]
@@ -55,6 +57,10 @@ fn default_rx_font_size() -> f32 {
     RX_FONT_DEFAULT
 }
 
+fn default_mono_font() -> String {
+    DEFAULT_MONO_FONT.to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -73,6 +79,7 @@ impl Default for Preferences {
             ending: 0,
             tx_height: TX_DEFAULT_HEIGHT,
             rx_font_size: RX_FONT_DEFAULT,
+            mono_font: default_mono_font(),
             auto_updates: true,
             record_default: false,
             keep_log_on_connect: true,
@@ -121,6 +128,12 @@ fn read(path: &Path) -> io::Result<Preferences> {
         || !(RX_FONT_MIN..=RX_FONT_MAX).contains(&prefs.rx_font_size)
     {
         prefs.rx_font_size = RX_FONT_DEFAULT;
+    }
+    let trimmed_font = prefs.mono_font.trim();
+    if trimmed_font.is_empty() || trimmed_font.len() > 128 {
+        prefs.mono_font = default_mono_font();
+    } else if trimmed_font.len() != prefs.mono_font.len() {
+        prefs.mono_font = trimmed_font.to_string();
     }
     if prefs.config.port.trim().is_empty() || prefs.config.baud == 0 {
         prefs.config = Config::default();
@@ -247,6 +260,7 @@ impl Desktop {
             ending: self.ending,
             tx_height: self.tx_height.as_f32(),
             rx_font_size: self.rx_font_size,
+            mono_font: self.mono_font.clone(),
             auto_updates: self.updates.automatic,
             record_default: self.record_default,
             keep_log_on_connect: self.keep_log_on_connect,
@@ -314,6 +328,7 @@ mod tests {
             ending: 3,
             tx_height: 220.,
             rx_font_size: 16.,
+            mono_font: "Consolas".into(),
             auto_updates: false,
             record_default: true,
             keep_log_on_connect: false,
