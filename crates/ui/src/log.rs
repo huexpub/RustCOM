@@ -254,6 +254,44 @@ fn export(path: PathBuf, source: Source, options: Options) -> io::Result<bool> {
     Ok(truncated)
 }
 
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
+
+fn export_plain_text(source: Source, binary: bool, ansi: bool) -> io::Result<(String, bool)> {
+    let mut out = Vec::new();
+    let mut content = ContentWriter::new(binary, ansi);
+    let mut push = |e: &Event| -> io::Result<()> {
+        let text = content.format_event(e);
+        if out.len() + text.len() + 1 > MAX_CLIPBOARD_BYTES {
+            return Err(io::Error::other("内容超过 32 MiB，请改用 TXT 文件导出"));
+        }
+        if binary {
+            out.extend_from_slice(text.as_bytes());
+            out.push(b'\n');
+        } else {
+            out.extend_from_slice(text.as_bytes());
+        }
+        Ok(())
+    };
+    let truncated = match source {
+        Source::Live(events) => {
+            for e in events {
+                push(&e)?;
+            }
+            false
+        }
+        Source::History(path) => capture::visit(&path, |e| push(&e))?,
+    };
+    let tail = content.finish_remaining();
+    if !tail.is_empty() {
+        if out.len() + tail.len() > MAX_CLIPBOARD_BYTES {
+            return Err(io::Error::other("内容超过 32 MiB，请改用 TXT 文件导出"));
+        }
+        out.extend_from_slice(tail.as_bytes());
+    }
+    let text = String::from_utf8_lossy(&out).into_owned();
+    Ok((text, truncated))
+}
+
 impl Desktop {
     fn export_option_card(
         cx: &Context<Self>,
@@ -364,7 +402,7 @@ impl Desktop {
         let card = col()
             .relative()
             .w_full()
-            .max_w(px(460.))
+            .max_w(px(540.))
             .p_4()
             .gap_3()
             .rounded_lg()
@@ -449,6 +487,14 @@ impl Desktop {
                             .gap_2()
                             .child(Self::export_compact_card(
                                 cx,
+                                "copy-txt",
+                                "copy",
+                                "剪贴板",
+                                "复制纯文本或 HEX",
+                                |s, _, cx| s.copy_plain_to_clipboard(cx),
+                            ))
+                            .child(Self::export_compact_card(
+                                cx,
                                 "save-txt",
                                 "file-text",
                                 "TXT",
@@ -514,6 +560,43 @@ impl Desktop {
                     })),
             )
             .child(card)
+    }
+
+    fn copy_plain_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.export_menu = false;
+        if self.events.is_empty() {
+            self.message = "当前没有可复制的数据".into();
+            return;
+        }
+        let binary = self.binary;
+        let ansi = self.colors.settings.ansi;
+        let source = self.replay_path().map_or_else(
+            || Source::Live(self.events.clone()),
+            |path| Source::History(path.clone()),
+        );
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { export_plain_text(source, binary, ansi) })
+                .await;
+            let _ = weak.update(cx, |s, cx| {
+                match result {
+                    Ok((text, truncated)) => {
+                        let bytes = text.len();
+                        let lines = text.lines().count();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        s.message = if truncated {
+                            format!("已复制 {lines} 行（{bytes} B）到剪贴板，已跳过未写完的末条记录")
+                        } else {
+                            format!("已复制 {lines} 行（{bytes} B）到剪贴板")
+                        };
+                    }
+                    Err(e) => s.message = format!("复制失败 · {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_as(&mut self, format: Format, cx: &mut Context<Self>) {
